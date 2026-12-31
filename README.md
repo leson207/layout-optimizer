@@ -112,7 +112,19 @@ Every symbol is scored as the keys you really press: layer key or Shift first, t
 
 Check: on the MonkeyRacer text, "Same-finger %, as layout sites count it" gives 0.92 for Graphite, the value its author publishes.
 
-Not included: combos, one-shot keys, repeat or magic keys, and tap-hold misfires.
+Not included: combos, one-shot keys and tap-hold misfires. Magic keys are not part of the score or of `optimize`; they have their own command, see below.
+
+## Magic key
+
+    ./kbopt magic keys.tsv mine.txt
+
+A magic key types something different after each key: after `u` it may type `e`, so that `ue` no longer needs the same finger twice. [Magic Sturdy](https://github.com/Ikcelaks/keyboard_layouts/blob/main/magic_sturdy/magic_sturdy.md) made the idea popular, and Oxeylyzer can search for such rules too. QMK calls it the [Alternate Repeat Key](https://docs.qmk.fm/features/repeat_key).
+
+`kbopt magic` takes a finished layout, tries the key on every place of layer 0 that is empty or holds a rarely used symbol, and prints the best places, the rules, and the code for QMK. `--at RT1` tries one place only, `--rules 6` limits what you have to learn.
+
+- The gain is computed from your pairs and triples with the same weights as `score`. It includes the way to and from the magic key.
+- What was on the key has to move; that cost is not included.
+- It assumes that you press the magic key without having to think. Nobody has measured that, so treat the gain as an upper limit.
 
 ## How the optimizer works
 

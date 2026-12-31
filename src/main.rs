@@ -2,6 +2,7 @@ mod data;
 mod day;
 mod fit;
 mod keys;
+mod magic;
 mod model;
 mod opt;
 mod record;
@@ -33,6 +34,10 @@ const HELP: &str = "kbopt: record how you type, then optimize a keyboard layout 
       --thumb-letters  --layer-letters   allow letters on thumb keys / above layer 0
       --tap-hold             layer keys may also type a symbol when tapped
       --search ils           Oxeylyzer's search method instead of simulated annealing
+  kbopt magic <keys.tsv> <layout file>         where a magic key (its output depends on the key before)
+                                               would help this layout, with rules for QMK
+      --at <key>             only try this key, for example RT1
+      --rules <n>            how many rules at most (default 12)
   kbopt weights                                print the scoring weights, their ranges and sources
 
   score and optimize accept --weights <file>.
@@ -192,6 +197,11 @@ fn run(a: Vec<String>) -> Result<(), String> {
             let [d, f] = r.plain.as_slice() else { return Err("fit <keys.tsv> <layout you recorded with>".into()) };
             learn(&load(d, &r)?, &Layout::load(f)?, r.get("-o").unwrap_or("my-weights.txt"))
         }
+        "magic" => {
+            let r = Args::new(rest, &with_time(&["--weights", "--at", "--rules"]), &[])?;
+            let [d, f] = r.plain.as_slice() else { return Err("magic <keys.tsv> <layout file>".into()) };
+            suggest_magic(&load(d, &r)?, &Layout::load(f)?, &Weights::load(r.get("--weights"))?, r.get("--at"), r.num("--rules", 12)?)
+        }
         "weights" => { print!("{}", Weights::default().describe()); Ok(()) }
         "help" | "-h" | "--help" => { println!("{HELP}"); Ok(()) }
         x => Err(format!("unknown command {x}\n\n{HELP}")),
@@ -239,6 +249,33 @@ fn learn(st: &Stats, l: &Layout, out: &str) -> Result<(), String> {
     if r.error > r.plain_error * 0.97 { println!("The terms explain almost nothing here. Is this the layout you recorded with?") }
     std::fs::write(out, w.describe()).map_err(|e| format!("{out}: {e}"))?;
     println!("written to {out}; use it with --weights {out}");
+    Ok(())
+}
+
+fn suggest_magic(st: &Stats, l: &Layout, w: &Weights, at: Option<&str>, max: usize) -> Result<(), String> {
+    /// A rule has to be learned; below this many ms per symbol it is not worth it.
+    const WORTH: f64 = 0.01;
+    let places = match at {
+        Some(id) => {
+            let k = l.board.key(id).ok_or_else(|| format!("--at: no key {id} on this board"))?;
+            if l.board.keys[k].nosym || l.holds.contains(&model::Hold::Key(k)) { return Err(format!("--at: {id} is a modifier or layer key")) }
+            vec![k]
+        }
+        None => magic::places(l, st),
+    };
+    let cost = score::evaluate(l, st, w)?.cost;
+    let mut v = places.into_iter().map(|k| magic::rules(l, st, w, k, max, WORTH)).collect::<Result<Vec<_>, _>>()?;
+    v.retain(|m| !m.rules.is_empty());
+    v.sort_by(|a, b| b.gain.total_cmp(&a.gain));
+    let Some(best) = v.first() else { println!("A magic key would not help this layout."); return Ok(()) };
+    let name = |m: &magic::Magic| format!("{:<5} {:<14}", l.board.keys[m.key].id, l.cells[0][m.key].sym().map_or("(empty)".into(), |s| format!("(now {s})")));
+    println!("Best places for a magic key, with up to {max} rules (saves of {cost:.2} ms per symbol):");
+    for m in v.iter().take(5) { println!("  {}{:>6.2}{:>7.1}%", name(m), m.gain, m.gain / cost * 100.0) }
+    if l.cells[0][best.key].sym().is_some() { println!("What is on the key now has to move elsewhere; that cost is not included.") }
+    println!("\nRules for {}:\n{:<8}{:<8}{:>16}{:>12}", l.board.keys[best.key].id, "after", "types", "per 1000 keys", "ms saved");
+    for r in &best.rules { println!("{:<8}{:<8}{:>16.1}{:>12.3}{}", r.after, r.types, r.share * 1000.0, r.gain, if r.same_finger { "  same finger" } else if r.after == r.types { "  repeat" } else { "" }) }
+    println!("\nFor QMK (REPEAT_KEY_ENABLE = yes in rules.mk, QK_AREP on the key):\n\n{}", magic::qmk(best));
+    println!("This assumes you press the magic key as fast as any other key there. Nobody has measured that.");
     Ok(())
 }
 
