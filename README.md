@@ -87,7 +87,7 @@ A layout file is both the wish you give the optimizer and the answer you get bac
     layer 2 hold auto          // the optimizer picks the key
     layer 3 hold auto free     // every symbol may move; write @left to keep one in place
 
-Put comments on lines of their own, starting with `//` (the ones above are only for explanation). Keys go row by row, left to right, as many as the board has. On sofle the thumb keys are LT0 to LT4 and RT0 to RT4, left to right; LT3, LT4, RT0 and RT1 can hold layers, and encoder presses are not included. A layer key does nothing else, as on the stock Sofle, unless you pass `--tap-hold`. Each symbol can appear only once; stock Sofle has the digits twice. On split36 the thumb keys are LT0 LT1 LT2 RT0 RT1 RT2.
+Put comments on lines of their own, starting with `//` (the ones above are only for explanation). Keys go row by row, left to right, as many as the board has. On sofle the thumb keys are LT0 to LT4 and RT0 to RT4, left to right; LT3, LT4, RT0 and RT1 can hold layers, and encoder presses are not included. A layer key does nothing else, as on the stock Sofle, unless you pass `--tap-hold`. A symbol can be repeated on other layers. The one on the lowest layer is the normal one; the others are only used between two keys of their own layer. The optimizer leaves copies where they are and does not count on them. On split36 the thumb keys are LT0 LT1 LT2 RT0 RT1 RT2.
 Named keys: spc ent tab esc bspc del left down up right home end pgup pgdn f1..f12 ins caps prtsc menu mute volup voldn play next prev.
 Symbols like `!` may be left out: they are then typed as Shift+1. The optimizer decides whether an own key is worth it.
 
@@ -113,6 +113,20 @@ Every symbol is scored as the keys you really press: layer key or Shift first, t
 Check: on the MonkeyRacer text, "Same-finger %, as layout sites count it" gives 0.92 for Graphite, the value its author publishes.
 
 Not included: combos, one-shot keys and tap-hold misfires. Magic keys are not part of the score or of `optimize`; they have their own command, see below.
+
+## Improve the layout you already know
+
+    ./kbopt plan keys.tsv my-layout.txt
+
+A new layout has to be learned all at once. `plan` instead improves yours in steps: each step is the best change that moves at most 4 symbols (`--moves`), and no symbol moves twice. It shows how much of the possible gain each step brings and writes `plan-1.txt`, `plan-2.txt` and so on. You can stop after any step. On our test texts, moving 4 keys of QWERTY gave more than a third of what a completely new layout would, and 12 keys two thirds ([details](docs/research.md)).
+
+The layer keys stay, and `--` cells stay empty: write `??` in your layout for keys that `plan` may fill.
+
+## The same symbol on two layers
+
+    ./kbopt copies keys.tsv my-layout.txt
+
+While you hold a layer key, an empty (`--`) key of that layer types what layer 0 has there, if your firmware has it as transparent (`KC_TRNS`). So `1.5` needs the layer key only once, and `score` counts it that way. If another symbol is in the way, a copy of `.` on that layer does the same. `copies` finds the useful ones. Expect around 1% at most.
 
 ## Magic key
 

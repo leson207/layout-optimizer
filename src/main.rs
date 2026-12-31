@@ -34,6 +34,14 @@ const HELP: &str = "kbopt: record how you type, then optimize a keyboard layout 
       --thumb-letters  --layer-letters   allow letters on thumb keys / above layer 0
       --tap-hold             layer keys may also type a symbol when tapped
       --search ils           Oxeylyzer's search method instead of simulated annealing
+  kbopt plan <keys.tsv> <your layout file>     improve the layout you use now in small steps
+      --moves <n>            symbols that move per step (default 4)
+      --steps <n>            how many steps (default 5)
+      -o <name>              writes name-1.txt, name-2.txt, ... (default plan)
+      --seconds, --threads, --seed, --thumb-letters, --layer-letters, --tap-hold   as in optimize
+  kbopt copies <keys.tsv> <layout file>        which symbols to repeat on another layer
+      -o <file>              write the result here (default copies.txt)
+      --max <n>              how many at most (default 6)
   kbopt magic <keys.tsv> <layout file>         where a magic key (its output depends on the key before)
                                                would help this layout, with rules for QMK
       --at <key>             only try this key, for example RT1
@@ -178,7 +186,7 @@ fn run(a: Vec<String>) -> Result<(), String> {
             let (st, w, l) = (load(d, &r)?, Weights::load(r.get("--weights"))?, Layout::load(f)?);
             let cpus = std::thread::available_parallelism().map_or(1, |n| n.get());
             let o = opt::Options { seconds: r.num("--seconds", 60.0)?, threads: r.num("--threads", cpus)?.max(1), seed: r.num("--seed", 1)?, thumb_letters: r.get("--thumb-letters").is_some(), layer_letters: r.get("--layer-letters").is_some(),
-                tap_hold: r.get("--tap-hold").is_some(), ils: match r.get("--search") { None | Some("sa") => false, Some("ils") => true, Some(x) => return Err(format!("--search {x}: use sa or ils")) } };
+                tap_hold: r.get("--tap-hold").is_some(), ils: match r.get("--search") { None | Some("sa") => false, Some("ils") => true, Some(x) => return Err(format!("--search {x}: use sa or ils")) }, budget: None };
             if !st.uni.contains_key("bspc") { eprintln!("note: this data has no Backspace, so it comes from text. Using rough guesses for editing keys.") }
             let out = r.get("-o").unwrap_or("optimized.txt").to_string();
             if out == *f { return Err("-o would overwrite the wanted layout".into()) }
@@ -196,6 +204,32 @@ fn run(a: Vec<String>) -> Result<(), String> {
             let r = Args::new(rest, &with_time(&["-o"]), &[])?;
             let [d, f] = r.plain.as_slice() else { return Err("fit <keys.tsv> <layout you recorded with>".into()) };
             learn(&load(d, &r)?, &Layout::load(f)?, r.get("-o").unwrap_or("my-weights.txt"))
+        }
+        "plan" => {
+            let r = Args::new(rest, &with_time(&["-o", "--seconds", "--threads", "--seed", "--weights", "--moves", "--steps"]), &["--thumb-letters", "--layer-letters", "--tap-hold"])?;
+            let [d, f] = r.plain.as_slice() else { return Err("plan <keys.tsv> <your layout file>".into()) };
+            let cpus = std::thread::available_parallelism().map_or(1, |n| n.get());
+            let o = opt::Options { seconds: r.num("--seconds", 30.0)? / 2.0, threads: r.num("--threads", cpus)?.max(1), seed: r.num("--seed", 1)?, thumb_letters: r.get("--thumb-letters").is_some(), layer_letters: r.get("--layer-letters").is_some(),
+                tap_hold: r.get("--tap-hold").is_some(), ils: false, budget: None };
+            let (moves, steps) = (r.num("--moves", 4)?, r.num("--steps", 5)?);
+            if moves < 2 || steps < 1 { return Err("--moves must be 2 or more (two symbols trade places), --steps 1 or more".into()) }
+            make_plan(&load(d, &r)?, &Layout::load(f)?, &Weights::load(r.get("--weights"))?, &o, moves, steps, r.get("-o").unwrap_or("plan"))
+        }
+        "copies" => {
+            let r = Args::new(rest, &with_time(&["-o", "--weights", "--max"]), &[])?;
+            let [d, f] = r.plain.as_slice() else { return Err("copies <keys.tsv> <layout file>".into()) };
+            let out = r.get("-o").unwrap_or("copies.txt");
+            if out == f { return Err("-o would overwrite your layout".into()) }
+            let (st, l, w) = (load(d, &r)?, Layout::load(f)?, Weights::load(r.get("--weights"))?);
+            let cost = score::evaluate(&l, &st, &w)?.cost;
+            let (c, added) = opt::copies(&l, &st, &w, r.num("--max", 6)?, 0.01)?;
+            if added.is_empty() { println!("No copy would save a noticeable amount."); return Ok(()) }
+            println!("{:<9}{:<8}{:<7}{:>10}", "symbol", "layer", "key", "ms saved");
+            for (s, n, k, g) in &added { println!("{s:<9}{n:<8}{:<7}{g:>10.3}", l.board.keys[*k].id) }
+            println!("together {:.1}% of {cost:.2} ms per symbol", added.iter().map(|a| a.3).sum::<f64>() / cost * 100.0);
+            std::fs::write(out, c.render()).map_err(|e| format!("{out}: {e}"))?;
+            println!("\n{}\nwritten to {out}", c.render());
+            Ok(())
         }
         "magic" => {
             let r = Args::new(rest, &with_time(&["--weights", "--at", "--rules"]), &[])?;
@@ -249,6 +283,33 @@ fn learn(st: &Stats, l: &Layout, out: &str) -> Result<(), String> {
     if r.error > r.plain_error * 0.97 { println!("The terms explain almost nothing here. Is this the layout you recorded with?") }
     std::fs::write(out, w.describe()).map_err(|e| format!("{out}: {e}"))?;
     println!("written to {out}; use it with --weights {out}");
+    Ok(())
+}
+
+fn make_plan(st: &Stats, l: &Layout, w: &Weights, o: &opt::Options, moves: usize, steps: usize, out: &str) -> Result<(), String> {
+    let cost = |l: &Layout| score::evaluate(l, st, w).map(|r| r.cost);
+    let start = cost(l)?;
+    let plan = opt::plan(l, st, w, o, moves, steps)?;
+    if plan.is_empty() { println!("No change of {moves} symbols improves this layout."); return Ok(()) }
+    eprintln!("now searching without a limit, to compare");
+    let free = cost(&opt::optimize(&opt::loosen(l), st, w, o)?.0)?;
+    let names: Vec<String> = (1..=plan.len()).map(|n| format!("{out}-{n}.txt")).collect();
+    if let Some(n) = names.iter().find(|n| Path::new(n).exists()) { return Err(format!("{n} exists already; choose another name with -o")) }
+    let total = st.total();
+    println!("Your layout costs {start:.2} ms per symbol. Moving everything freely could reach about {free:.2}.\n");
+    println!("{:<6}{:>8}{:>10}{:>16}{:>18}", "step", "cost", "better", "of what is", "of your typing");
+    println!("{:<6}{:>8}{:>10}{:>16}{:>18}", "", "", "by", "possible", "is on moved keys");
+    let mut prev = start;
+    for (n, s) in plan.iter().enumerate() {
+        let c = cost(&s.layout)?;
+        let share: f64 = st.uni.iter().filter(|(t, _)| s.moved.iter().any(|m| m.0 == keys::parse_token(t).1)).map(|u| u.1).sum::<f64>() / total;
+        println!("{:<6}{c:>8.2}{:>9.1}%{:>15.0}%{:>17.1}%", n + 1, (1.0 - c / prev) * 100.0, (start - c) / (start - free).max(1e-9) * 100.0, share * 100.0);
+        prev = c;
+        std::fs::write(&names[n], s.layout.render()).map_err(|e| format!("{}: {e}", names[n]))?;
+    }
+    println!();
+    for (n, s) in plan.iter().enumerate() { println!("step {}: {}", n + 1, s.moved.iter().map(|(s, a, b)| format!("{s} {a}->{b}")).collect::<Vec<_>>().join(", ")) }
+    println!("\nwritten to {}. Take the next step when the last one feels natural;\nno symbol moves twice, and you can stop after any step.", names.join(", "));
     Ok(())
 }
 

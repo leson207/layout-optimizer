@@ -146,6 +146,29 @@ impl Scorer<'_> {
     }
 }
 
+impl Scorer<'_> {
+    /// A layer key or modifier has to be pressed between `a` and `b`.
+    pub fn new_hold(&self, a: State, b: State) -> bool {
+        let (ha, hb) = (self.held(a), self.held(b));
+        hb.list().iter().any(|k| !ha.list().contains(k))
+    }
+    /// Everything that depends on how the key in the middle is typed.
+    fn through(&self, a: State, b: State, c: State) -> Terms {
+        let mut t = self.unary(b);
+        for o in [self.pair(a, b), self.pair(b, c), self.triple(a, b, c)] { t.add(&o, 1.0) }
+        t
+    }
+    /// What only shows over three keys. A hold pressed in between breaks the movement up, so
+    /// then the three do not follow each other directly and nothing is counted.
+    pub fn triple(&self, a: State, b: State, c: State) -> Terms {
+        if self.new_hold(a, b) || self.new_hold(b, c) { return Terms::default() }
+        let mut t = self.skip(a, c);
+        let f = |s: State| self.key(s.key).fid() as u8;
+        match redirect(f(a), f(b), f(c)) { 0 => {} n => { t.redirect = 1.0; t.weak_redirect = (n == 2) as u8 as f32 } }
+        t
+    }
+}
+
 fn effort(k: &Key, t: &mut Terms) { *(if k.finger == 4 { &mut t.thumb_effort } else { &mut t.effort }) += k.effort }
 
 /// Colemak Mod-DH: 2.5, 3 and 4 points for 0, 1 and 2 rows apart, times the finger factor.
@@ -177,6 +200,8 @@ pub struct Report {
     pub comfort: f64,
     pub cost: f64,
     pub learn: f64,
+    /// Saved by keeping a layer key down for a key of another layer; already part of the cost.
+    pub held_through: f64,
     pub finger: [f64; 10],
     pub layer: Vec<f64>,
     /// Same-finger pairs the way layout sites count them: only pairs of characters on the first
@@ -186,18 +211,44 @@ pub struct Report {
 }
 
 /// Finds how a layout types a token.
-pub struct Finder<'a> { pos: HashMap<&'a str, (u8, u16)> }
+pub struct Finder<'a> {
+    l: &'a Layout,
+    pos: HashMap<&'a str, (u8, u16)>,
+    /// the same symbol on a higher layer as well
+    copies: HashMap<(u8, &'a str), u16>,
+}
 impl<'a> Finder<'a> {
     pub fn new(l: &'a Layout) -> Self {
-        let mut pos = HashMap::new();
-        for (n, c) in l.cells.iter().enumerate() { for (k, s) in c.iter().enumerate() { if let Some(s) = s.sym() { pos.insert(s, (n as u8, k as u16)); } } }
-        Finder { pos }
+        let (mut pos, mut copies) = (HashMap::new(), HashMap::new());
+        for (n, c) in l.cells.iter().enumerate() { for (k, s) in c.iter().enumerate() { if let Some(s) = s.sym() {
+            if pos.contains_key(s) { copies.insert((n as u8, s), k as u16); } else { pos.insert(s, (n as u8, k as u16)); }
+        } } }
+        Finder { l, pos, copies }
     }
     pub fn find(&self, tok: &str) -> Option<State> {
         let (mods, sym) = keys::parse_token(tok);
         if let Some((layer, key)) = self.pos.get(sym) { return Some(State { layer: *layer, key: *key, mods }) }
         let u = keys::unshift(sym)?;
         self.pos.get(u.as_str()).map(|(layer, key)| State { layer: *layer, key: *key, mods: mods | keys::S })
+    }
+    /// How to type a token without letting go of `layer`: with a copy there, or through a `--` cell,
+    /// which the firmware passes on to layer 0. `s` is the normal way to type it.
+    pub fn stay(&self, layer: u8, s: State, tok: &str) -> Option<State> {
+        let (mods, sym) = keys::parse_token(tok);
+        if let Some(k) = self.copies.get(&(layer, sym)) { return Some(State { layer, key: *k, mods }) }
+        if !self.pos.contains_key(sym) {
+            if let Some(k) = keys::unshift(sym).and_then(|u| self.copies.get(&(layer, u.as_str())).copied()) { return Some(State { layer, key: k, mods: mods | keys::S }) }
+        }
+        let k = s.key as usize;
+        (s.layer == 0 && self.l.cells[layer as usize][k] == Cell::Closed && self.l.holds[layer as usize] != Hold::Key(k)).then_some(State { layer, ..s })
+    }
+    /// One key between two of the same layer (`1.5`): the way to type it with the layer still held,
+    /// if that is cheaper than letting go. Returns it with the cost saved.
+    pub fn hold_through(&self, sc: &Scorer, w: &Weights, x: State, y: State, z: State, tok: &str) -> Option<(State, f64)> {
+        if x.layer == 0 || x.layer != z.layer || y.layer == x.layer { return None }
+        let s = self.stay(x.layer, y, tok)?;
+        let gain = (sc.through(x, y, z).cost(w) - sc.through(x, s, z).cost(w)) as f64;
+        (gain > 0.0).then_some((s, gain))
     }
 }
 
@@ -214,7 +265,7 @@ pub fn evaluate(l: &Layout, st: &Stats, w: &Weights) -> Result<Report, String> {
     let sc = scorer(l)?;
     let f = Finder::new(l);
     let total = st.total().max(1e-9);
-    let mut r = Report { t: Terms::default(), time: 0.0, comfort: 0.0, cost: 0.0, learn: 0.0, finger: [0.0; 10], layer: vec![0.0; l.cells.len()], sfb_web: 0.0, missing: vec![] };
+    let mut r = Report { t: Terms::default(), time: 0.0, comfort: 0.0, cost: 0.0, learn: 0.0, held_through: 0.0, finger: [0.0; 10], layer: vec![0.0; l.cells.len()], sfb_web: 0.0, missing: vec![] };
     let mut starts: HashMap<&str, f64> = st.uni.iter().map(|(k, v)| (k.as_str(), *v as f64)).collect();
     for ((_, b), c) in &st.bi { if let Some(x) = starts.get_mut(b.as_str()) { *x -= c.n as f64 } }
     let st_of: HashMap<&str, Option<State>> = st.uni.keys().map(|k| (k.as_str(), f.find(k))).collect();
@@ -249,16 +300,16 @@ pub fn evaluate(l: &Layout, st: &Stats, w: &Weights) -> Result<Report, String> {
     for ((a, b, d), c) in &st.tri {
         let c = *c as f64 / total;
         let (Some(x), Some(z)) = (get(a), get(d)) else { continue };
-        parts.push((sc.skip(x, z), c));
-        let Some(y) = get(b) else { continue };
-        let f = |s: State| l.board.keys[s.key as usize].fid() as u8;
-        match redirect(f(x), f(y), f(z)) {
-            0 => {}
-            n => parts.push((Terms { redirect: 1.0, weak_redirect: (n == 2) as u8 as f32, ..Default::default() }, c)),
+        let Some(y) = get(b) else { parts.push((sc.skip(x, z), c)); continue };
+        parts.push((sc.triple(x, y, z), c));
+        if let Some((s, gain)) = f.hold_through(&sc, w, x, y, z, b) {
+            parts.push((sc.through(x, s, z), c));
+            parts.push((sc.through(x, y, z), -c));
+            r.held_through += gain * c;
         }
     }
     // smallest first keeps rounding errors small
-    parts.sort_by(|a, b| a.1.total_cmp(&b.1));
+    parts.sort_by(|a, b| a.1.abs().total_cmp(&b.1.abs()));
     for (t, c) in &parts { r.t.add(t, *c) }
     for (a, b, dx, dy) in learn_pairs() {
         if let (Some(x), Some(y)) = (f.pos.get(a.as_str()), f.pos.get(b.as_str())) {
@@ -353,6 +404,7 @@ pub fn table(names: &[String], rs: &[Report], w: &Weights) -> String {
         row(&format!("  {f} left / right, %"), &|r| format!("{:.1} / {:.1}", r.finger[i] * 100.0, r.finger[i + 5] * 100.0));
     }
     row("Symbols per layer, %", &|r| r.layer.iter().map(|x| format!("{:.0}", x * 100.0)).collect::<Vec<_>>().join("/"));
+    row("Saved by keeping a layer key down, ms", &|r| format!("{:.2}", r.held_through));
     row("Broken groups (learnability), ms", &|r| format!("{:.2}", r.learn));
     o
 }

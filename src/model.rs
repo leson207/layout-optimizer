@@ -154,7 +154,7 @@ impl Layout {
             }
             for (k, s) in c.iter().enumerate().filter_map(|(k, c)| c.sym().map(|s| (k, s))) {
                 if !known.iter().any(|x| x == s) { return Err(format!("layer {n}: unknown symbol `{s}`")) }
-                if let Some(m) = seen.insert(s.to_string(), n) { return Err(format!("`{s}` is on layer {m} and layer {n}; each symbol may appear once")) }
+                if seen.insert(s.to_string(), n) == Some(n) { return Err(format!("`{s}` is twice on layer {n}; copies must be on different layers")) }
                 if self.board.keys[k].nosym { return Err(format!("layer {n}: `{s}` sits on modifier key {}", self.board.keys[k].id)) }
                 if n > 0 && self.holds[n] == Hold::Key(k) { return Err(format!("layer {n}: `{s}` is on the key that holds the layer")) }
             }

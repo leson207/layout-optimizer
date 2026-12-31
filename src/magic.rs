@@ -31,7 +31,7 @@ pub fn rules(l: &Layout, st: &Stats, w: &Weights, key: usize, max: usize, min: f
     let total = st.total().max(1e-9);
     let m = State { layer: 0, key: key as u16, mods: 0 };
     let fid = |s: State| l.board.keys[s.key as usize].fid() as u8;
-    let turn = |a: State, b: State, c: State| w.points_ms * match redirect(fid(a), fid(b), fid(c)) { 0 => 0.0, 1 => w.redirect, _ => w.redirect + w.weak_redirect };
+    let three = |a: State, b: State, c: State| sc.triple(a, b, c).cost(w);
     let pair = |a: State, b: State| sc.pair(a, b).cost(w);
     let states: HashMap<&str, State> = st.uni.keys().filter_map(|k| Some((k.as_str(), f.find(k)?))).collect();
     let get = |t: &str| states.get(t).copied();
@@ -49,11 +49,11 @@ pub fn rules(l: &Layout, st: &Stats, w: &Weights, key: usize, max: usize, min: f
         let n = n / total;
         // the magic key is the second of the three
         if let (Some(a), true) = (after(x), typed(y)) {
-            if let Some(e) = save.get_mut(&(a, y.as_str())) { e.0 += n * (pair(sy, sz) - pair(m, sz) + turn(sx, sy, sz) - turn(sx, m, sz)) as f64 }
+            if let Some(e) = save.get_mut(&(a, y.as_str())) { e.0 += n * (pair(sy, sz) - pair(m, sz) + three(sx, sy, sz) - three(sx, m, sz)) as f64 }
         }
         // or the third
         if let (Some(a), true) = (after(y), typed(z)) {
-            if let Some(e) = save.get_mut(&(a, z.as_str())) { e.0 += n * (sc.skip(sx, sz).cost(w) - sc.skip(sx, m).cost(w) + turn(sx, sy, sz) - turn(sx, sy, m)) as f64 }
+            if let Some(e) = save.get_mut(&(a, z.as_str())) { e.0 += n * (three(sx, sy, sz) - three(sx, sy, m)) as f64 }
         }
     }
     // The best output for every key, best keys first.
@@ -150,9 +150,7 @@ mod tests {
             match last.last() { None => cost += sc.start(s).cost(w) as f64, Some(p) => cost += sc.pair(p.0, s).cost(w) as f64 }
             if last.len() > 1 {
                 let (a, b) = (&last[last.len() - 2], &last[last.len() - 1]);
-                cost += sc.skip(a.1, s).cost(w) as f64;
-                let id = |s: State| l.board.keys[s.key as usize].fid() as u8;
-                cost += (w.points_ms * [0.0, w.redirect, w.redirect + w.weak_redirect][redirect(id(a.1), id(b.0), id(s))]) as f64;
+                cost += sc.triple(a.1, b.0, s).cost(w) as f64;
             }
             last.push((s, plain, tok, magic));
         }

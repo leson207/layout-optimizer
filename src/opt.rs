@@ -10,7 +10,9 @@ pub struct Options { pub seconds: f64, pub threads: usize, pub seed: u64, pub th
     /// layer keys may also type a symbol when tapped
     pub tap_hold: bool,
     /// iterated local search instead of annealing
-    pub ils: bool }
+    pub ils: bool,
+    /// start from the given layout and move at most this many symbols
+    pub budget: Option<usize> }
 
 /// Search settings, found by comparing 16 to 32 runs per setting on English and on code.
 /// Temperatures are shares of the cost of a typical worsening move.
@@ -19,6 +21,8 @@ const COLD: f64 = HOT * 0.02;
 /// Share of moves that swap two columns, and of the others that start on layer 0, where most typing happens.
 const COLUMN_MOVES: f64 = 0.03;
 const BASE_MOVES: f64 = 0.3;
+/// With a budget, ms per symbol a moved key has to earn, so that none moves for nothing.
+const MOVED: f64 = 0.02;
 const POOL: u16 = u16::MAX;
 const NONE: u16 = u16::MAX;
 
@@ -109,12 +113,14 @@ impl<'a> Problem<'a> {
                 if let Some(&b) = tix.get(b.as_str()) { tris.push(([a, b, c], (*n as f64 / total) as f32)) }
             }
         }
-        pairs.extend(skips.into_iter().map(|((a, b), v)| (a, b, v as f32, true)));
         // The search keeps the most frequent sequences; the final report always uses everything.
-        pairs.sort_by(|a, b| b.2.total_cmp(&a.2).then((a.0, a.1).cmp(&(b.0, b.1))));
         tris.sort_by(|a, b| b.1.total_cmp(&a.1).then(a.0.cmp(&b.0)));
-        pairs.truncate(12000);
         tris.truncate(12000);
+        // These carry their own skip cost, because it depends on the key in the middle.
+        for ([a, _, c], v) in &tris { *skips.get_mut(&(*a, *c)).unwrap() -= *v as f64 }
+        pairs.extend(skips.into_iter().filter(|s| s.1 > 1e-9).map(|((a, b), v)| (a, b, v as f32, true)));
+        pairs.sort_by(|a, b| b.2.total_cmp(&a.2).then((a.0, a.1).cmp(&(b.0, b.1))));
+        pairs.truncate(12000);
         let learn: Vec<_> = learn_pairs().iter().filter_map(|(a, b, x, y)| Some((*ix.get(a.as_str())?, *ix.get(b.as_str())?, *x, *y))).collect();
         let mut by_sym = vec![Touch::default(); syms.len()];
         for (i, t) in toks.iter().enumerate() { by_sym[t.sym as usize].toks.push(i as u32) }
@@ -135,18 +141,18 @@ impl<'a> Problem<'a> {
 }
 
 /// Costs precomputed for one choice of hold keys.
-struct Tables { n: usize, uni: Vec<f32>, start: Vec<f32>, pair: Vec<f32>, skip: Vec<f32>, fid: Vec<u8>, turn: Vec<f32>, nslots: usize, act: Vec<usize> }
+struct Tables { n: usize, uni: Vec<f32>, start: Vec<f32>, pair: Vec<f32>, skip: Vec<f32>, new_hold: Vec<bool>, fid: Vec<u8>, turn: Vec<f32>, nslots: usize, act: Vec<usize> }
 impl Tables {
     fn new(p: &Problem, act: &[usize]) -> Tables {
         let sc = Scorer { board: &p.l.board, act: act.to_vec() };
         let nslots = p.nkeys * p.l.cells.len();
         let n = nslots * p.modsets.len();
         let st = |i: usize| State { layer: (i % nslots / p.nkeys) as u8, key: (i % nslots % p.nkeys) as u16, mods: p.modsets[i / nslots] };
-        let mut t = Tables { n, uni: vec![], start: vec![], pair: Vec::with_capacity(n * n), skip: Vec::with_capacity(p.nkeys * p.nkeys), fid: vec![], turn: vec![], nslots, act: act.to_vec() };
+        let mut t = Tables { n, uni: vec![], start: vec![], pair: Vec::with_capacity(n * n), skip: Vec::with_capacity(p.nkeys * p.nkeys), new_hold: Vec::with_capacity(n * n), fid: vec![], turn: vec![], nslots, act: act.to_vec() };
         for i in 0..n {
             t.uni.push(sc.unary(st(i)).cost(p.w));
             t.start.push(sc.start(st(i)).cost(p.w));
-            for j in 0..n { t.pair.push(sc.pair(st(i), st(j)).cost(p.w)) }
+            for j in 0..n { t.pair.push(sc.pair(st(i), st(j)).cost(p.w)); t.new_hold.push(sc.new_hold(st(i), st(j))) }
         }
         for i in 0..p.nkeys { for j in 0..p.nkeys { t.skip.push(sc.skip(st(i), st(j)).cost(p.w)) } }
         t.fid = p.l.board.keys.iter().map(|k| k.fid() as u8).collect();
@@ -175,6 +181,8 @@ struct Search<'a> {
     todo: Vec<(u8, u32, f32)>,
     /// symbol -> cost of all triples it is part of; no move can save more than that on triples
     tri_sum: Vec<f64>,
+    /// With a budget: where every symbol was, and how many are somewhere else now.
+    home: Vec<u16>, away: usize, budget: Option<usize>,
 }
 
 impl<'a> Search<'a> {
@@ -189,16 +197,16 @@ impl<'a> Search<'a> {
             let c = &p.l.cells[l][k];
             let blocked = p.l.board.keys[k].nosym || (l > 0 && t.act[l] == k) || (l == 0 && !o.tap_hold && t.act[1..].contains(&k));
             if c.movable() && !blocked { open.push(s as u16) }
-            if let Cell::Fixed(x) = c { if let Some(&i) = ix.get(x.as_str()) { slot[i] = s as u16; at[s] = i as u16 } }
+            if let Cell::Fixed(x) = c { if let Some(&i) = ix.get(x.as_str()) { if slot[i] == POOL { slot[i] = s as u16; at[s] = i as u16 } } }
         }
         let fixed: Vec<bool> = slot.iter().map(|s| *s != POOL).collect();
         if keep_start {
             for &s in &open {
-                if let Cell::Free(x) = &p.l.cells[s as usize / p.nkeys][s as usize % p.nkeys] { if let Some(&i) = ix.get(x.as_str()) { slot[i] = s; at[s as usize] = i as u16 } }
+                if let Cell::Free(x) = &p.l.cells[s as usize / p.nkeys][s as usize % p.nkeys] { if let Some(&i) = ix.get(x.as_str()) { if slot[i] == POOL { slot[i] = s; at[s as usize] = i as u16 } } }
             }
         }
         // Place the rest: letters first, then what has no Shift fallback, then shifted symbols if room is left.
-        let mut todo: Vec<usize> = (0..p.syms.len()).filter(|i| slot[*i] == POOL).collect();
+        let mut todo: Vec<usize> = (0..p.syms.len()).filter(|i| slot[*i] == POOL && !(o.budget.is_some() && p.base[*i] != NONE)).collect();
         for i in (1..todo.len()).rev() { todo.swap(i, rng.below(i + 1)) }
         todo.sort_by_key(|i| if p.letter[*i] { 0 } else if p.base[*i] == NONE { 1 } else { 2 });
         let mut empty: Vec<u16> = open.iter().copied().filter(|s| at[*s as usize] == NONE).collect();
@@ -216,7 +224,8 @@ impl<'a> Search<'a> {
         let mut is_open = vec![false; ns];
         for &s in &open { is_open[s as usize] = true }
         let base_open = open.iter().filter(|s| (**s as usize) < p.nkeys).count();
-        let mut s = Search { p, t, slot, at, open, base_open, is_open, pool, state: vec![0; n], key: vec![0; n], c_uni: vec![0.0; n], c_pair: vec![0.0; p.pairs.len()],
+        let home = slot.clone();
+        let mut s = Search { p, t, home, away: 0, budget: o.budget, slot, at, open, base_open, is_open, pool, state: vec![0; n], key: vec![0; n], c_uni: vec![0.0; n], c_pair: vec![0.0; p.pairs.len()],
             c_tri: vec![0.0; p.tris.len()], c_learn: vec![0.0; p.learn.len()], stamp: vec![0; p.pairs.len().max(p.tris.len())], now: 0, todo: vec![], tri_sum: vec![] };
         for i in 0..n { s.resolve(i) }
         for i in 0..n { s.c_uni[i] = s.uni_cost(i) }
@@ -227,7 +236,7 @@ impl<'a> Search<'a> {
         Ok(s)
     }
     fn sum_tris(&mut self) { self.tri_sum = self.p.by_sym.iter().map(|t| t.tris.iter().map(|i| self.c_tri[*i as usize] as f64).sum()).collect() }
-    fn total(&self) -> f64 { [&self.c_uni, &self.c_pair, &self.c_tri, &self.c_learn].iter().flat_map(|v| v.iter()).map(|x| *x as f64).sum() }
+    fn total(&self) -> f64 { [&self.c_uni, &self.c_pair, &self.c_tri, &self.c_learn].iter().flat_map(|v| v.iter()).map(|x| *x as f64).sum::<f64>() + self.away as f64 * MOVED }
     fn resolve(&mut self, i: usize) {
         let t = &self.p.toks[i];
         let (mut s, mut m) = (self.slot[t.sym as usize], t.mods);
@@ -243,8 +252,10 @@ impl<'a> Search<'a> {
     }
     #[inline] fn tri_cost(&self, i: usize) -> f32 {
         let (t, v) = self.p.tris[i];
+        let s = t.map(|t| self.state[t as usize] as usize);
+        if self.t.new_hold[s[0] * self.t.n + s[1]] || self.t.new_hold[s[1] * self.t.n + s[2]] { return 0.0 }
         let f = t.map(|t| self.t.fid[self.key[t as usize] as usize] as usize);
-        v * self.t.turn[f[0] * 100 + f[1] * 10 + f[2]]
+        v * (self.t.turn[f[0] * 100 + f[1] * 10 + f[2]] + self.t.skip[self.key[t[0] as usize] as usize * self.p.nkeys + self.key[t[2] as usize] as usize])
     }
     fn learn_cost(&self, i: usize) -> f32 {
         let (a, b, x, y) = self.p.learn[i];
@@ -352,10 +363,17 @@ impl<'a> Search<'a> {
     fn price(&mut self, mv: &Move) -> f64 { self.attempt(mv, f64::INFINITY, false) }
     fn attempt(&mut self, mv: &Move, limit: f64, make: bool) -> f64 {
         let old = mv.pool.map_or(NONE, |(s, _)| self.at[s as usize]);
+        let before = self.away;
         let moved = self.apply(mv);
+        if let Some(n) = self.budget {
+            self.away = (0..self.slot.len()).filter(|s| self.slot[*s] != self.home[*s]).count();
+            if self.away > n { self.unapply(mv, old); self.away = before; return f64::INFINITY }
+        }
+        let new_keys = (self.away as f64 - before as f64) * MOVED;
         let all = self.affected(&moved);
-        let d = self.change(&all, limit);
+        let d = self.change(&all, limit - new_keys) + new_keys;
         if make && d <= limit { self.keep(); return d }
+        self.away = before;
         self.unapply(mv, old);
         for m in self.affected(&moved) { for &i in &self.p.by_sym[m as usize].toks { self.resolve(i as usize) } }
         d
@@ -381,6 +399,20 @@ impl<'a> Search<'a> {
     }
     fn random_move(&mut self, rng: &mut Rng, o: &Options) -> Option<Move> {
         if self.open.is_empty() { return None }
+        if self.budget.is_some() && self.away > 0 && rng.unit() < 0.4 {
+            // Send a moved symbol home, or exchange the places of two moved ones. Without this a
+            // spent budget blocks nearly every move.
+            let far: Vec<usize> = (0..self.slot.len()).filter(|s| self.slot[*s] != self.home[*s]).collect();
+            let x = far[rng.below(far.len())];
+            let (from, y) = (self.slot[x], far[rng.below(far.len())]);
+            let to = if rng.unit() < 0.5 { self.home[x] } else { self.slot[y] };
+            if from == to { return None }
+            // only what can be typed with Shift may leave the layout
+            let may_go = |s: u16| s == NONE || self.p.base[s as usize] != NONE;
+            if from == POOL { return may_go(self.at[to as usize]).then(|| Move { swaps: vec![], pool: Some((to, x as u16)) }) }
+            if to == POOL { return may_go(x as u16).then(|| Move { swaps: vec![], pool: Some((from, NONE)) }) }
+            return (self.fits(x as u16, to, o) && self.fits(self.at[to as usize], from, o)).then(|| Move { swaps: vec![(from, to)], pool: None });
+        }
         if rng.unit() < COLUMN_MOVES { return self.column_move(rng, o) }
         let a = if self.base_open > 0 && rng.unit() < BASE_MOVES { self.open[rng.below(self.base_open)] } else { self.open[rng.below(self.open.len())] };
         let r = rng.below(100);
@@ -426,7 +458,7 @@ impl<'a> Search<'a> {
     fn anneal(&mut self, moves: u64, rng: &mut Rng, o: &Options) -> f64 {
         // Start temperature: typical size of a worsening move.
         let (mut up, mut n) = (0.0, 0);
-        for _ in 0..500 { if let Some(m) = self.random_move(rng, o) { let d = self.price(&m); if d > 0.0 { up += d; n += 1 } } }
+        for _ in 0..500 { if let Some(m) = self.random_move(rng, o) { let d = self.price(&m); if d > 0.0 && d.is_finite() { up += d; n += 1 } } }
         let t0 = (up / n.max(1) as f64 * HOT).max(1e-9);
         let mut cost = self.total();
         let mut best = (cost, self.slot.clone());
@@ -494,6 +526,7 @@ impl<'a> Search<'a> {
         for &s in &self.open { self.at[s as usize] = NONE }
         self.slot.copy_from_slice(slots);
         for (i, s) in slots.iter().enumerate() { if *s != POOL { self.at[*s as usize] = i as u16 } }
+        if self.budget.is_some() { self.away = slots.iter().zip(&self.home).filter(|(a, b)| a != b).count() }
         let all: Vec<u16> = (0..slots.len() as u16).collect();
         self.change(&all, f64::INFINITY);
         self.keep();
@@ -605,6 +638,113 @@ pub fn optimize(l: &Layout, st: &Stats, w: &Weights, o: &Options) -> Result<(Lay
     Ok((r.swap_remove(0).2, log, near))
 }
 
+pub struct Step {
+    pub layout: Layout,
+    /// symbol, old key, new key; `-` when it had no key of its own
+    pub moved: Vec<(String, String, String)>,
+}
+
+/// Where a symbol sits, readable: `L21`, or `1:L21` on layer 1.
+fn place(l: &Layout, sym: &str) -> String {
+    l.cells.iter().enumerate().find_map(|(n, c)| c.iter().position(|c| c.sym() == Some(sym)).map(|k| match n { 0 => l.board.keys[k].id.clone(), n => format!("{n}:{}", l.board.keys[k].id) })).unwrap_or("-".into())
+}
+
+/// Lets the optimizer move every symbol of a finished layout, and leaves out what it cannot type.
+pub fn loosen(l: &Layout) -> Layout {
+    let mut o = l.clone();
+    let has = |s: &str| l.cells.iter().flatten().any(|c| c.sym() == Some(s));
+    for s in keys::default_symbols() { if !has(&s) && !keys::unshift(&s).is_some_and(|u| has(&u)) { o.skip.push(s) } }
+    let mut seen = vec![];
+    for c in o.cells.iter_mut().flatten() {
+        // copies stay where they are
+        if let Cell::Fixed(s) = c { if !seen.contains(s) { seen.push(s.clone()); *c = Cell::Free(s.clone()) } }
+    }
+    o
+}
+
+/// Improves a finished layout in steps of at most `size` moved symbols. What moved once stays
+/// there in later steps, so nothing has to be learned twice.
+pub fn plan(l: &Layout, st: &Stats, w: &Weights, o: &Options, size: usize, count: usize) -> Result<Vec<Step>, String> {
+    let mut cur = loosen(l);
+    let act = scorer(l)?.act;
+    let mut done: Vec<String> = vec![];
+    let mut out: Vec<Step> = vec![];
+    for n in 0..count {
+        let p = Problem::new(&cur, st, w)?;
+        let t = Tables::new(&p, &act);
+        let o = Options { budget: Some(size), ..*o };
+        let clock = std::time::Instant::now();
+        let best = std::thread::scope(|sc| {
+            let runs: Vec<_> = (0..o.threads).map(|i| { let (p, t, o) = (&p, &t, &o); sc.spawn(move || {
+                let mut rng = Rng(o.seed.wrapping_mul(1_000_003).wrapping_add((n * 1000 + i) as u64));
+                let mut best: Option<(f64, Layout)> = None;
+                while best.is_none() || clock.elapsed().as_secs_f64() < o.seconds / count as f64 {
+                    let mut s = match Search::new(p, t, o, &mut rng, true) { Ok(s) => s, Err(e) => return Err(e) };
+                    let c = s.anneal(60_000, &mut rng, o);
+                    if best.as_ref().is_none_or(|b| c < b.0) { best = Some((c, s.layout())) }
+                }
+                Ok(best.unwrap())
+            }) }).collect();
+            runs.into_iter().map(|r| r.join().unwrap()).collect::<Result<Vec<_>, _>>()
+        })?.into_iter().min_by(|a, b| a.0.total_cmp(&b.0)).unwrap().1;
+        let mut syms: Vec<&str> = best.cells.iter().flatten().chain(cur.cells.iter().flatten()).filter_map(|c| c.sym()).collect();
+        syms.sort(); syms.dedup();
+        let moved: Vec<_> = syms.into_iter().map(|s| (s.to_string(), place(&cur, s), place(&best, s))).filter(|m| m.1 != m.2).collect();
+        if moved.is_empty() { break }
+        done.extend(moved.iter().map(|m| m.0.clone()));
+        for (c, b) in cur.cells.iter_mut().flatten().zip(best.cells.iter().flatten()) {
+            if c.movable() || matches!(b, Cell::Fixed(_)) { *c = match b.sym() { None => Cell::Open, Some(s) if done.iter().any(|d| d == s) || !c.movable() => Cell::Fixed(s.into()), Some(s) => Cell::Free(s.into()) } }
+        }
+        let mut layout = best;
+        layout.skip = l.skip.clone();
+        out.push(Step { layout, moved });
+    }
+    Ok(out)
+}
+
+/// Adds up to `max` copies of symbols on empty keys of higher layers, best first, each worth at
+/// least `min` ms per symbol. Returns the layout and for each copy: symbol, layer, key, gain.
+pub fn copies(l: &Layout, st: &Stats, w: &Weights, max: usize, min: f64) -> Result<(Layout, Vec<(String, usize, usize, f64)>), String> {
+    let sc = scorer(l)?;
+    let total = st.total().max(1e-9);
+    let mut cur = l.clone();
+    let mut out = vec![];
+    // One key between two of the same layer: only there a copy saves the layer key.
+    let f = Finder::new(l);
+    let mut spots: Vec<(State, State, State, &str, f64)> = st.tri.iter().filter_map(|((a, b, c), n)| {
+        let (x, y, z) = (f.find(a)?, f.find(b)?, f.find(c)?);
+        (x.layer > 0 && x.layer == z.layer && y.layer < x.layer).then_some((x, y, z, b.as_str(), n / total))
+    }).collect();
+    spots.sort_by(|a, b| b.4.total_cmp(&a.4).then(a.3.cmp(b.3)));
+    let saved = |l: &Layout, n: usize| -> f64 { let f = Finder::new(l); spots.iter().filter(|s| s.0.layer as usize == n).filter_map(|(x, y, z, t, c)| Some(f.hold_through(&sc, w, *x, *y, *z, t)?.1 * c)).sum() };
+    while out.len() < max {
+        let mut best: Option<(f64, usize, usize, String)> = None;
+        for n in 1..cur.cells.len() {
+            let now = saved(&cur, n);
+            let mut often: HashMap<&str, f64> = HashMap::new();
+            for s in spots.iter().filter(|s| s.0.layer as usize == n) {
+                let sym = keys::parse_token(s.3).1;
+                if cur.cells.iter().flatten().any(|c| c.sym() == Some(sym)) && !cur.cells[n].iter().any(|c| c.sym() == Some(sym)) { *often.entry(sym).or_default() += s.4 }
+            }
+            let mut often: Vec<_> = often.into_iter().collect();
+            often.sort_by(|a, b| b.1.total_cmp(&a.1).then(a.0.cmp(b.0)));
+            for (sym, _) in often.into_iter().take(12) {
+                for k in 0..cur.board.keys.len() {
+                    if cur.cells[n][k] != Cell::Closed || cur.board.keys[k].nosym || cur.holds[n] == Hold::Key(k) { continue }
+                    let mut t = cur.clone();
+                    t.cells[n][k] = Cell::Fixed(sym.into());
+                    let gain = saved(&t, n) - now;
+                    if gain >= min && best.as_ref().is_none_or(|b| gain > b.0) { best = Some((gain, n, k, sym.into())) }
+                }
+            }
+        }
+        let Some((gain, n, k, sym)) = best else { break };
+        cur.cells[n][k] = Cell::Fixed(sym.clone());
+        out.push((sym, n, k, gain));
+    }
+    Ok((cur, out))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -622,7 +762,7 @@ mod tests {
         for n in 0..layers { t += &format!("layer {n} free\n{}\n", "?? ".repeat(36)) }
         Layout::parse(&t).unwrap()
     }
-    const O: Options = Options { seconds: 0.5, threads: 2, seed: 1, thumb_letters: false, layer_letters: false, tap_hold: true, ils: false };
+    const O: Options = Options { seconds: 0.5, threads: 2, seed: 1, thumb_letters: false, layer_letters: false, tap_hold: true, ils: false, budget: None };
 
     #[test]
     fn incremental_cost_matches_full_recount() {
@@ -654,8 +794,49 @@ mod tests {
         s.anneal(5000, &mut rng, &O);
         let r = evaluate(&s.layout(), &st, &w).unwrap();
         let learn: f64 = s.c_learn.iter().map(|x| *x as f64).sum();
-        assert!((r.cost - (s.total() - learn)).abs() < 1e-2, "{} vs {}", r.cost, s.total() - learn);
+        assert!((r.cost + r.held_through - (s.total() - learn)).abs() < 1e-2, "{} vs {}", r.cost, s.total() - learn);
         assert!(r.missing.is_empty());
+    }
+    #[test]
+    fn plan_moves_few_keys_and_none_twice() {
+        let l = Layout::parse(include_str!("../layouts/split36-qwerty.txt")).unwrap();
+        let (st, w) = (data(), Weights::default());
+        let steps = plan(&l, &st, &w, &O, 4, 3).unwrap();
+        assert_eq!(steps.len(), 3);
+        let (mut before, mut cost, mut seen) = (l.clone(), evaluate(&l, &st, &w).unwrap().cost, vec![]);
+        for s in &steps {
+            assert!(!s.moved.is_empty() && s.moved.len() <= 4, "{:?}", s.moved);
+            for m in &s.moved { assert!(!seen.contains(&m.0), "{} moved twice", m.0); seen.push(m.0.clone()) }
+            // nothing else changed, nothing got lost
+            for sym in before.cells.iter().flatten().filter_map(|c| c.sym()) {
+                assert!(s.moved.iter().any(|m| m.0 == sym) || place(&before, sym) == place(&s.layout, sym), "{sym}");
+            }
+            let r = evaluate(&s.layout, &st, &w).unwrap();
+            assert!(r.cost < cost, "{} is not better than {cost}", r.cost);
+            assert_eq!(r.missing.len(), evaluate(&l, &st, &w).unwrap().missing.len());
+            Layout::parse(&s.layout.render()).unwrap();
+            cost = r.cost; before = s.layout.clone();
+        }
+    }
+    #[test]
+    fn copies_save_what_they_promise() {
+        let mut st = Stats::default();
+        st.import_text(&"pi is 3.14159, 2.5 and 10.25; also 1.5 1.5 2 0 1 7\n".repeat(5));
+        let w = Weights::default();
+        let mut l = Layout::parse(include_str!("../layouts/split36-qwerty.txt")).unwrap();
+        // no way through for the dot
+        let dot = l.cells[0].iter().position(|c| c.sym() == Some(".")).unwrap();
+        let n = l.cells.iter().position(|c| c.iter().any(|c| c.sym() == Some("1"))).unwrap();
+        if l.cells[n][dot] == Cell::Closed { let k = l.cells[n].iter().position(|c| c.sym() == Some("1")).unwrap(); l.cells[n].swap(dot, k) }
+        let before = evaluate(&l, &st, &w).unwrap().cost;
+        let (c, added) = copies(&l, &st, &w, 3, 0.001).unwrap();
+        assert!(added.iter().any(|a| a.0 == "."), "{added:?}");
+        let gain = before - evaluate(&c, &st, &w).unwrap().cost;
+        assert!((gain - added.iter().map(|a| a.3).sum::<f64>()).abs() < 1e-3, "{gain} {added:?}");
+        Layout::parse(&c.render()).unwrap();
+        // a wish may hold copies too
+        let (b, ..) = optimize(&c, &st, &w, &O).unwrap();
+        assert_eq!(b.cells, c.cells);
     }
     #[test]
     fn respects_the_wanted_layout() {
