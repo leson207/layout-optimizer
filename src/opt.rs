@@ -12,6 +12,13 @@ pub struct Options { pub seconds: f64, pub threads: usize, pub seed: u64, pub th
     /// iterated local search instead of annealing
     pub ils: bool }
 
+/// Search settings, found by comparing 16 to 32 runs per setting on English and on code.
+/// Temperatures are shares of the cost of a typical worsening move.
+const HOT: f64 = 0.3;
+const COLD: f64 = HOT * 0.02;
+/// Share of moves that swap two columns, and of the others that start on layer 0, where most typing happens.
+const COLUMN_MOVES: f64 = 0.03;
+const BASE_MOVES: f64 = 0.3;
 const POOL: u16 = u16::MAX;
 const NONE: u16 = u16::MAX;
 
@@ -128,14 +135,14 @@ impl<'a> Problem<'a> {
 }
 
 /// Costs precomputed for one choice of hold keys.
-struct Tables { n: usize, uni: Vec<f32>, start: Vec<f32>, pair: Vec<f32>, skip: Vec<f32>, fid: Vec<u8>, nslots: usize, act: Vec<usize> }
+struct Tables { n: usize, uni: Vec<f32>, start: Vec<f32>, pair: Vec<f32>, skip: Vec<f32>, fid: Vec<u8>, turn: Vec<f32>, nslots: usize, act: Vec<usize> }
 impl Tables {
     fn new(p: &Problem, act: &[usize]) -> Tables {
         let sc = Scorer { board: &p.l.board, act: act.to_vec() };
         let nslots = p.nkeys * p.l.cells.len();
         let n = nslots * p.modsets.len();
         let st = |i: usize| State { layer: (i % nslots / p.nkeys) as u8, key: (i % nslots % p.nkeys) as u16, mods: p.modsets[i / nslots] };
-        let mut t = Tables { n, uni: vec![], start: vec![], pair: Vec::with_capacity(n * n), skip: Vec::with_capacity(p.nkeys * p.nkeys), fid: vec![], nslots, act: act.to_vec() };
+        let mut t = Tables { n, uni: vec![], start: vec![], pair: Vec::with_capacity(n * n), skip: Vec::with_capacity(p.nkeys * p.nkeys), fid: vec![], turn: vec![], nslots, act: act.to_vec() };
         for i in 0..n {
             t.uni.push(sc.unary(st(i)).cost(p.w));
             t.start.push(sc.start(st(i)).cost(p.w));
@@ -143,6 +150,9 @@ impl Tables {
         }
         for i in 0..p.nkeys { for j in 0..p.nkeys { t.skip.push(sc.skip(st(i), st(j)).cost(p.w)) } }
         t.fid = p.l.board.keys.iter().map(|k| k.fid() as u8).collect();
+        // cost of three fingers in a row, indexed by their ids as a decimal number
+        let c = [0.0, p.w.redirect, p.w.redirect + p.w.weak_redirect].map(|c| c * p.w.points_ms);
+        t.turn = (0..1000).map(|i| c[redirect((i / 100) as u8, (i / 10 % 10) as u8, (i % 10) as u8)]).collect();
         t
     }
 }
@@ -153,13 +163,18 @@ struct Search<'a> {
     t: &'a Tables,
     slot: Vec<u16>,       // symbol -> slot or POOL
     at: Vec<u16>,         // slot -> symbol or NONE
-    open: Vec<u16>,       // slots that may change
+    open: Vec<u16>,       // slots that may change, layer 0 first
+    base_open: usize,     // how many of them are on layer 0
+    is_open: Vec<bool>,
     pool: Vec<u16>,       // symbols that may be off the layout
     state: Vec<u32>,      // token -> table index
     key: Vec<u16>,        // token -> key
     c_uni: Vec<f32>, c_pair: Vec<f32>, c_tri: Vec<f32>, c_learn: Vec<f32>,
     stamp: Vec<u32>, now: u32,
-    undo: Vec<(u8, u32, f32)>,
+    /// new costs of the move being tried, written only if it is kept
+    todo: Vec<(u8, u32, f32)>,
+    /// symbol -> cost of all triples it is part of; no move can save more than that on triples
+    tri_sum: Vec<f64>,
 }
 
 impl<'a> Search<'a> {
@@ -198,15 +213,20 @@ impl<'a> Search<'a> {
         }
         let pool = (0..p.syms.len()).filter(|i| p.base[*i] != NONE && !fixed[*i]).map(|i| i as u16).collect();
         let n = p.toks.len();
-        let mut s = Search { p, t, slot, at, open, pool, state: vec![0; n], key: vec![0; n], c_uni: vec![0.0; n], c_pair: vec![0.0; p.pairs.len()],
-            c_tri: vec![0.0; p.tris.len()], c_learn: vec![0.0; p.learn.len()], stamp: vec![0; p.pairs.len().max(p.tris.len())], now: 0, undo: vec![] };
+        let mut is_open = vec![false; ns];
+        for &s in &open { is_open[s as usize] = true }
+        let base_open = open.iter().filter(|s| (**s as usize) < p.nkeys).count();
+        let mut s = Search { p, t, slot, at, open, base_open, is_open, pool, state: vec![0; n], key: vec![0; n], c_uni: vec![0.0; n], c_pair: vec![0.0; p.pairs.len()],
+            c_tri: vec![0.0; p.tris.len()], c_learn: vec![0.0; p.learn.len()], stamp: vec![0; p.pairs.len().max(p.tris.len())], now: 0, todo: vec![], tri_sum: vec![] };
         for i in 0..n { s.resolve(i) }
         for i in 0..n { s.c_uni[i] = s.uni_cost(i) }
         for i in 0..p.pairs.len() { s.c_pair[i] = s.pair_cost(i) }
         for i in 0..p.tris.len() { s.c_tri[i] = s.tri_cost(i) }
         for i in 0..p.learn.len() { s.c_learn[i] = s.learn_cost(i) }
+        s.sum_tris();
         Ok(s)
     }
+    fn sum_tris(&mut self) { self.tri_sum = self.p.by_sym.iter().map(|t| t.tris.iter().map(|i| self.c_tri[*i as usize] as f64).sum()).collect() }
     fn total(&self) -> f64 { [&self.c_uni, &self.c_pair, &self.c_tri, &self.c_learn].iter().flat_map(|v| v.iter()).map(|x| *x as f64).sum() }
     fn resolve(&mut self, i: usize) {
         let t = &self.p.toks[i];
@@ -223,8 +243,8 @@ impl<'a> Search<'a> {
     }
     #[inline] fn tri_cost(&self, i: usize) -> f32 {
         let (t, v) = self.p.tris[i];
-        let f = t.map(|t| self.t.fid[self.key[t as usize] as usize]);
-        v * self.p.w.points_ms * [0.0, self.p.w.redirect, self.p.w.redirect + self.p.w.weak_redirect][redirect(f[0], f[1], f[2])]
+        let f = t.map(|t| self.t.fid[self.key[t as usize] as usize] as usize);
+        v * self.t.turn[f[0] * 100 + f[1] * 10 + f[2]]
     }
     fn learn_cost(&self, i: usize) -> f32 {
         let (a, b, x, y) = self.p.learn[i];
@@ -237,54 +257,64 @@ impl<'a> Search<'a> {
         if sym != NONE { self.slot[sym as usize] = s }
         if s != POOL { self.at[s as usize] = sym }
     }
-    /// Recompute everything that depends on these symbols and return the change in cost.
-    fn update(&mut self, moved: &[u16]) -> f64 {
+    /// The moved symbols, and those typed as Shift + a moved one: `!` moves together with `1`.
+    fn affected(&self, moved: &[u16]) -> Vec<u16> {
         let mut all: Vec<u16> = Vec::with_capacity(moved.len() * 2);
         for &m in moved.iter().filter(|m| **m != NONE) {
             all.push(m);
-            // `!` typed as Shift+1 moves together with `1`
             let d = self.p.shifted[m as usize];
-            if d != NONE && self.slot[d as usize] == POOL { all.push(d) }
+            if d != NONE && self.slot[d as usize] == POOL && !moved.contains(&d) { all.push(d) }
         }
+        all
+    }
+    /// Change in cost after these symbols moved. The new costs wait in `todo` until `keep`.
+    /// Stops early, returning infinity, once the change is certain to exceed `limit`.
+    fn change(&mut self, all: &[u16], limit: f64) -> f64 {
         let p = self.p;
-        self.undo.clear();
+        self.todo.clear();
         let mut d = 0.0;
-        for &m in &all { for &i in &p.by_sym[m as usize].toks { self.resolve(i as usize) } }
-        for &m in &all { for &i in &p.by_sym[m as usize].toks {
-            let c = self.uni_cost(i as usize);
-            let o = std::mem::replace(&mut self.c_uni[i as usize], c);
-            d += (c - o) as f64; self.undo.push((0, i, o));
+        for &m in all { for &i in &p.by_sym[m as usize].toks { self.resolve(i as usize) } }
+        for &m in all { for &i in &p.by_sym[m as usize].toks {
+            let (c, o) = (self.uni_cost(i as usize), self.c_uni[i as usize]);
+            if c != o { d += (c - o) as f64; self.todo.push((0, i, c)) }
+        } }
+        for &m in all { for &i in &p.by_sym[m as usize].learn {
+            // a pair with both ends moved is seen twice
+            let (a, b) = (p.learn[i as usize].0, p.learn[i as usize].1);
+            if m == b && all.contains(&a) { continue }
+            let (c, o) = (self.learn_cost(i as usize), self.c_learn[i as usize]);
+            if c != o { d += (c - o) as f64; self.todo.push((3, i, c)) }
         } }
         self.now += 1;
-        for &m in &all { for &i in &p.by_sym[m as usize].pairs {
+        for &m in all { for &i in &p.by_sym[m as usize].pairs {
             if std::mem::replace(&mut self.stamp[i as usize], self.now) == self.now { continue }
-            let c = self.pair_cost(i as usize);
-            let o = std::mem::replace(&mut self.c_pair[i as usize], c);
-            if c != o { d += (c - o) as f64; self.undo.push((1, i, o)) }
+            let (c, o) = (self.pair_cost(i as usize), self.c_pair[i as usize]);
+            if c != o { d += (c - o) as f64; self.todo.push((1, i, c)) }
         } }
+        // Triples never cost less than nothing (unless the user likes redirects), so this is the most they can save.
+        if p.w.redirect >= 0.0 && p.w.redirect + p.w.weak_redirect >= 0.0 && p.w.points_ms >= 0.0 && d - all.iter().map(|m| self.tri_sum[*m as usize]).sum::<f64>() > limit + 1e-6 { return f64::INFINITY }
         self.now += 1;
-        for &m in &all { for &i in &p.by_sym[m as usize].tris {
+        for &m in all { for &i in &p.by_sym[m as usize].tris {
             if std::mem::replace(&mut self.stamp[i as usize], self.now) == self.now { continue }
-            let c = self.tri_cost(i as usize);
-            let o = std::mem::replace(&mut self.c_tri[i as usize], c);
-            if c != o { d += (c - o) as f64; self.undo.push((2, i, o)) }
-        } }
-        for &m in &all { for &i in &p.by_sym[m as usize].learn {
-            let c = self.learn_cost(i as usize);
-            let o = std::mem::replace(&mut self.c_learn[i as usize], c);
-            if c != o { d += (c - o) as f64; self.undo.push((3, i, o)) }
+            let (c, o) = (self.tri_cost(i as usize), self.c_tri[i as usize]);
+            if c != o { d += (c - o) as f64; self.todo.push((2, i, c)) }
         } }
         d
     }
-    fn revert(&mut self, moved: &[u16]) {
-        for (k, i, o) in self.undo.drain(..).rev() {
-            match k { 0 => self.c_uni[i as usize] = o, 1 => self.c_pair[i as usize] = o, 2 => self.c_tri[i as usize] = o, _ => self.c_learn[i as usize] = o }
-        }
-        for &m in moved.iter().filter(|m| **m != NONE) {
-            for j in 0..self.p.by_sym[m as usize].toks.len() { let i = self.p.by_sym[m as usize].toks[j] as usize; self.resolve(i) }
-            let d = self.p.shifted[m as usize];
-            if d != NONE && self.slot[d as usize] == POOL {
-                for j in 0..self.p.by_sym[d as usize].toks.len() { let i = self.p.by_sym[d as usize].toks[j] as usize; self.resolve(i) }
+    fn keep(&mut self) {
+        for (k, i, c) in self.todo.drain(..) {
+            let i = i as usize;
+            match k {
+                0 => self.c_uni[i] = c,
+                1 => self.c_pair[i] = c,
+                2 => {
+                    let d = (c - std::mem::replace(&mut self.c_tri[i], c)) as f64;
+                    let s = self.p.tris[i].0.map(|t| self.p.toks[t as usize].sym as usize);
+                    self.tri_sum[s[0]] += d;
+                    if s[1] != s[0] { self.tri_sum[s[1]] += d }
+                    if s[2] != s[0] && s[2] != s[1] { self.tri_sum[s[2]] += d }
+                }
+                _ => self.c_learn[i] = c,
             }
         }
     }
@@ -316,19 +346,43 @@ impl<'a> Search<'a> {
         }
         for &(a, b) in mv.swaps.iter().rev() { let (x, y) = (self.at[a as usize], self.at[b as usize]); self.put(x, b); self.put(y, a) }
     }
-    fn try_move(&mut self, mv: &Move, accept: impl FnOnce(f64) -> bool) -> f64 {
+    /// Makes the move if it changes the cost by `limit` at most. Returns the change made.
+    fn try_move(&mut self, mv: &Move, limit: f64) -> f64 { let d = self.attempt(mv, limit, true); if d <= limit { d } else { 0.0 } }
+    /// What the move would cost, without making it.
+    fn price(&mut self, mv: &Move) -> f64 { self.attempt(mv, f64::INFINITY, false) }
+    fn attempt(&mut self, mv: &Move, limit: f64, make: bool) -> f64 {
         let old = mv.pool.map_or(NONE, |(s, _)| self.at[s as usize]);
         let moved = self.apply(mv);
-        let d = self.update(&moved);
-        if accept(d) { return d }
+        let all = self.affected(&moved);
+        let d = self.change(&all, limit);
+        if make && d <= limit { self.keep(); return d }
         self.unapply(mv, old);
-        // `moved` states are recomputed from the restored placement
-        self.revert(&moved);
-        0.0
+        for m in self.affected(&moved) { for &i in &self.p.by_sym[m as usize].toks { self.resolve(i as usize) } }
+        d
+    }
+    /// Swap what two columns hold on one layer, row by row: this changes fingers without breaking up
+    /// a good set of letters, which single swaps can only do through many worse layouts.
+    fn column_move(&mut self, rng: &mut Rng, o: &Options) -> Option<Move> {
+        let keys = &self.p.l.board.keys;
+        let nk = self.p.nkeys;
+        let (a, b) = (self.open[rng.below(self.open.len())] as usize, self.open[rng.below(self.open.len())] as usize);
+        let layer = a / nk;
+        let (ka, kb) = (&keys[a % nk], &keys[b % nk]);
+        if ka.col == kb.col || ka.finger == 4 || kb.finger == 4 { return None }
+        let mut swaps = vec![];
+        for (i, k) in keys.iter().enumerate().filter(|(_, k)| k.finger != 4 && k.col == ka.col) {
+            let Some(j) = keys.iter().position(|q| q.finger != 4 && q.col == kb.col && q.row == k.row) else { continue };
+            let (x, y) = ((layer * nk + i) as u16, (layer * nk + j) as u16);
+            if !self.is_open[x as usize] || !self.is_open[y as usize] { continue }
+            let (sx, sy) = (self.at[x as usize], self.at[y as usize]);
+            if (sx != NONE || sy != NONE) && self.fits(sx, y, o) && self.fits(sy, x, o) { swaps.push((x, y)) }
+        }
+        (!swaps.is_empty()).then_some(Move { swaps, pool: None })
     }
     fn random_move(&mut self, rng: &mut Rng, o: &Options) -> Option<Move> {
         if self.open.is_empty() { return None }
-        let a = self.open[rng.below(self.open.len())];
+        if rng.unit() < COLUMN_MOVES { return self.column_move(rng, o) }
+        let a = if self.base_open > 0 && rng.unit() < BASE_MOVES { self.open[rng.below(self.base_open)] } else { self.open[rng.below(self.open.len())] };
         let r = rng.below(100);
         let x = self.at[a as usize];
         if r < 12 && !self.pool.is_empty() {
@@ -369,18 +423,18 @@ impl<'a> Search<'a> {
         let y = self.at[b as usize];
         (a != b && (x != NONE || y != NONE) && self.fits(x, b, o) && self.fits(y, a, o)).then(|| Move { swaps: vec![(a, b)], pool: None })
     }
-    fn anneal(&mut self, moves: u64, rng: &mut Rng, o: &Options, hot: f64) -> f64 {
+    fn anneal(&mut self, moves: u64, rng: &mut Rng, o: &Options) -> f64 {
         // Start temperature: typical size of a worsening move.
         let (mut up, mut n) = (0.0, 0);
-        for _ in 0..500 { if let Some(m) = self.random_move(rng, o) { self.try_move(&m, |d| { if d > 0.0 { up += d; n += 1 } false }); } }
-        let t0 = (up / n.max(1) as f64 * hot).max(1e-9);
+        for _ in 0..500 { if let Some(m) = self.random_move(rng, o) { let d = self.price(&m); if d > 0.0 { up += d; n += 1 } } }
+        let t0 = (up / n.max(1) as f64 * HOT).max(1e-9);
         let mut cost = self.total();
         let mut best = (cost, self.slot.clone());
         for i in 0..moves {
-            let temp = t0 * (1e-4f64).powf(i as f64 / moves as f64);
+            let temp = t0 * (COLD / HOT).powf(i as f64 / moves as f64);
             let Some(m) = self.random_move(rng, o) else { continue };
             let u = rng.unit();
-            cost += self.try_move(&m, |d| d <= 0.0 || u < (-d / temp).exp());
+            cost += self.try_move(&m, -temp * u.ln());
             if cost < best.0 - 1e-9 { best.0 = cost; best.1.copy_from_slice(&self.slot) }
         }
         self.restore(&best.1);
@@ -392,7 +446,7 @@ impl<'a> Search<'a> {
                     let (a, b) = (self.open[i], self.open[j]);
                     let (x, y) = (self.at[a as usize], self.at[b as usize]);
                     if (x == NONE && y == NONE) || !self.fits(x, b, o) || !self.fits(y, a, o) { continue }
-                    gain += self.try_move(&Move { swaps: vec![(a, b)], pool: None }, |d| d < -1e-5);
+                    gain += self.try_move(&Move { swaps: vec![(a, b)], pool: None }, -1e-5);
                 }
             }
             if gain > -1e-5 { break }
@@ -412,7 +466,7 @@ impl<'a> Search<'a> {
                     let (x, y) = (self.at[a as usize], self.at[b as usize]);
                     if (x == NONE && y == NONE) || !self.fits(x, b, o) || !self.fits(y, a, o) { continue }
                     left -= 1;
-                    gain += self.try_move(&Move { swaps: vec![(a, b)], pool: None }, |d| d < -1e-5);
+                    gain += self.try_move(&Move { swaps: vec![(a, b)], pool: None }, -1e-5);
                 }
                 for i in 0..self.open.len() {
                     let a = self.open[i];
@@ -422,16 +476,16 @@ impl<'a> Search<'a> {
                             let y = self.pool[j];
                             if self.slot[y as usize] != POOL { continue }
                             left -= 1;
-                            let d = self.try_move(&Move { swaps: vec![], pool: Some((a, y)) }, |d| d < -1e-5);
+                            let d = self.try_move(&Move { swaps: vec![], pool: Some((a, y)) }, -1e-5);
                             if d < 0.0 { gain += d; break }
                         }
-                    } else if self.p.base[x as usize] != NONE { left -= 1; gain += self.try_move(&Move { swaps: vec![], pool: Some((a, NONE)) }, |d| d < -1e-5) }
+                    } else if self.p.base[x as usize] != NONE { left -= 1; gain += self.try_move(&Move { swaps: vec![], pool: Some((a, NONE)) }, -1e-5) }
                 }
                 if gain > -1e-5 || left <= 0 { break }
             }
             let c = self.total();
             if c < best.0 { best = (c, self.slot.clone()) } else { self.restore(&best.1) }
-            if left > 0 { let mut k = 0; while k < 5 { if let Some(m) = self.random_move(rng, o) { self.try_move(&m, |_| true); k += 1 } } }
+            if left > 0 { let mut k = 0; while k < 5 { if let Some(m) = self.random_move(rng, o) { self.try_move(&m, f64::INFINITY); k += 1 } } }
         }
         self.restore(&best.1);
         self.total()
@@ -441,7 +495,9 @@ impl<'a> Search<'a> {
         self.slot.copy_from_slice(slots);
         for (i, s) in slots.iter().enumerate() { if *s != POOL { self.at[*s as usize] = i as u16 } }
         let all: Vec<u16> = (0..slots.len() as u16).collect();
-        self.update(&all);
+        self.change(&all, f64::INFINITY);
+        self.keep();
+        self.sum_tris();
     }
     fn layout(&self) -> Layout {
         let mut l = self.p.l.clone();
@@ -490,12 +546,17 @@ pub fn optimize(l: &Layout, st: &Stats, w: &Weights, o: &Options) -> Result<(Lay
     let mut rng = Rng(o.seed);
     let mut s = Search::new(&p, &t, o, &mut rng, true)?;
     let c = std::time::Instant::now();
-    for i in 0..30_000 { if let Some(m) = s.random_move(&mut rng, o) { let u = rng.unit(); s.try_move(&m, |d| d < 0.0 || (i < 2000 && u < 0.5)); } }
+    for i in 0..30_000 { if let Some(m) = s.random_move(&mut rng, o) { let u = rng.unit(); s.try_move(&m, if i < 2000 && u < 0.5 { f64::INFINITY } else { 0.0 }); } }
     let rate = 30_000.0 / c.elapsed().as_secs_f64();
     drop(s);
     eprintln!("{} symbols, {} ways to choose the layer keys, about {:.0}k moves/s per thread", p.syms.len(), choices.len(), rate / 1000.0);
+    // The first guess is for one busy thread; every round corrects it for the next.
+    let rate = std::cell::Cell::new(rate);
     let round = |jobs: &[(usize, u64)], secs: f64| -> Vec<(f64, usize, Layout)> {
-        let moves = ((secs * rate * o.threads as f64 / jobs.len() as f64) as u64).max(20_000);
+        // every thread does this many jobs one after the other
+        let turns = jobs.len().div_ceil(o.threads) as f64;
+        let moves = ((secs * rate.get() / turns) as u64).max(20_000);
+        let begin = std::time::Instant::now();
         let next = std::sync::atomic::AtomicUsize::new(0);
         let out = std::sync::Mutex::new(vec![]);
         std::thread::scope(|sc| {
@@ -506,26 +567,38 @@ pub fn optimize(l: &Layout, st: &Stats, w: &Weights, o: &Options) -> Result<(Lay
                     let t = Tables::new(&p, &choices[c]);
                     let mut rng = Rng(seed);
                     if let Ok(mut s) = Search::new(&p, &t, o, &mut rng, false) {
-                        let v = if o.ils { s.climb(moves, &mut rng, o) } else { s.anneal(moves, &mut rng, o, 0.5) };
+                        let v = if o.ils { s.climb(moves, &mut rng, o) } else { s.anneal(moves, &mut rng, o) };
                         out.lock().unwrap().push((v, c, s.layout()));
                     }
                 });
             }
         });
+        rate.set(moves as f64 * turns / begin.elapsed().as_secs_f64());
         let mut v = out.into_inner().unwrap();
         v.sort_by(|a, b| a.0.total_cmp(&b.0).then(a.1.cmp(&b.1)));
         v
     };
     let seed = |i: usize| o.seed.wrapping_mul(1_000_003).wrapping_add(i as u64);
-    let mut fin: Vec<usize> = vec![0];
-    if choices.len() > 1 {
-        let r = round(&(0..choices.len()).map(|c| (c, seed(c))).collect::<Vec<_>>(), o.seconds * 0.4);
-        fin = r.iter().take(3).map(|x| x.1).collect();
+    // Each round has as many runs as keeps all threads busy, shared by the choices still in the race.
+    let jobs = |fin: &[usize], min: usize, first: usize| -> Vec<(usize, u64)> {
+        let n = fin.len().max(min).div_ceil(o.threads) * o.threads;
+        (0..n).map(|i| (fin[i % fin.len()], seed(first + i))).collect()
+    };
+    let mut fin: Vec<usize> = (0..choices.len()).collect();
+    let mut all: Vec<(f64, usize, Layout)> = vec![];
+    // Halving: a quarter of the time on all choices, a quarter on the best third, the rest on the best two.
+    for (n, keep) in [choices.len().div_ceil(3).max(3), 2].into_iter().enumerate() {
+        if fin.len() <= keep { continue }
+        all.extend(round(&jobs(&fin, 0, n * 1000), o.seconds * 0.25));
+        all.sort_by(|a, b| a.0.total_cmp(&b.0).then(a.1.cmp(&b.1)));
+        fin.clear();
+        for x in &all { if fin.len() < keep && !fin.contains(&x.1) { fin.push(x.1) } }
         eprintln!("layer keys compared after {:.0}s, best: {}", clock.elapsed().as_secs_f64(), fin.iter().map(|c| names(&choices[*c])).collect::<Vec<_>>().join(", "));
     }
-    let runs = (o.threads * 3).max(6);
     let left = (o.seconds - clock.elapsed().as_secs_f64()).max(0.2);
-    let mut r = round(&(0..runs).map(|i| (fin[i % fin.len()], seed(1000 + i))).collect::<Vec<_>>(), left);
+    let mut r = round(&jobs(&fin, 4.max(o.threads * 2), 2000), left);
+    // an earlier, shorter run may have been lucky
+    if !all.is_empty() && r.first().is_none_or(|x| all[0].0 < x.0) { r.insert(0, all.swap_remove(0)) }
     if r.is_empty() { return Err("no valid arrangement found".into()) }
     let log = r.iter().map(|x| format!("{:.4}  hold {}", x.0, if l.holds.len() > 1 { names(&choices[x.1]) } else { "-".into() })).collect();
     let near = r.iter().filter(|x| x.0 <= r[0].0 * 1.01).count();
@@ -560,7 +633,7 @@ mod tests {
         let mut s = Search::new(&p, &t, &O, &mut rng, false).unwrap();
         let mut c = s.total();
         for i in 0..20_000 {
-            if let Some(m) = s.random_move(&mut rng, &O) { let u = rng.unit(); c += s.try_move(&m, |d| d < 0.0 || u < 0.5) }
+            if let Some(m) = s.random_move(&mut rng, &O) { let u = rng.unit(); c += s.try_move(&m, if u < 0.5 { f64::INFINITY } else { 0.0 }) }
             if i % 1000 == 0 {
                 for i in 0..p.toks.len() { let old = (s.state[i], s.key[i]); s.resolve(i); assert_eq!(old, (s.state[i], s.key[i])) }
                 let full: f64 = (0..p.toks.len()).map(|i| s.uni_cost(i) as f64).chain((0..p.pairs.len()).map(|i| s.pair_cost(i) as f64))
@@ -578,7 +651,7 @@ mod tests {
         let t = Tables::new(&p, &hold_choices(&l, true)[2]);
         let mut rng = Rng(3);
         let mut s = Search::new(&p, &t, &O, &mut rng, false).unwrap();
-        s.anneal(5000, &mut rng, &O, 0.5);
+        s.anneal(5000, &mut rng, &O);
         let r = evaluate(&s.layout(), &st, &w).unwrap();
         let learn: f64 = s.c_learn.iter().map(|x| *x as f64).sum();
         assert!((r.cost - (s.total() - learn)).abs() < 1e-2, "{} vs {}", r.cost, s.total() - learn);

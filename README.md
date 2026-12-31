@@ -116,7 +116,7 @@ Not included: combos, one-shot keys, repeat or magic keys, and tap-hold misfires
 
 ## How the optimizer works
 
-Simulated annealing on all layers together. It compares every possible choice of layer keys, then spends the rest of the time on the best three. Moves are priced exactly from the 12,000 most frequent pairs and 12,000 most frequent triples; the final score uses all data. `--search ils` selects Oxeylyzer's method, which gave 1 to 2% worse results in the same time in a small test. More `--seconds` gives better results; a few percent between runs is normal.
+Simulated annealing on all layers together. It tries every possible choice of layer keys and drops the worse ones in two steps, then spends the last half of the time on the best two. Besides single swaps it also swaps whole finger columns. Moves are priced exactly from the 12,000 most frequent pairs and 12,000 most frequent triples; the final score uses all data. `--search ils` selects Oxeylyzer's method, which gave 1 to 2% worse results in the same time in a small test. More `--seconds` gives better results; a few percent between runs is normal.
 
 Letters stay on layer 0 and off the thumbs unless you pass `--layer-letters` or `--thumb-letters`.
 
