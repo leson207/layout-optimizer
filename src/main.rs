@@ -37,7 +37,8 @@ const HELP: &str = "kbopt: record how you type, then optimize a keyboard layout 
 
   score and optimize accept --weights <file>.
   stats, fit, score and optimize accept:
-      --half-life <days>     typing this many days before the newest day counts half (default 90, 0 = all equal)
+      --half-life <days>     typing this many days before the newest day counts half (0 = all equal;
+                             default: measured on your recording, or 90 while there are too few days)
       --since <YYYY-MM-DD>   leave out older days, for example from before you changed your layout";
 
 fn main() {
@@ -75,14 +76,21 @@ fn read(p: &str) -> Result<Log, String> {
     if let Some(d) = undated { eprintln!("note: {p} has no dates; all of it counts as typed on {}", day::format(d)) }
     Ok(l)
 }
-fn times(a: &Args) -> Result<(f64, Option<i32>), String> {
-    let h: f64 = a.num("--half-life", 90.0)?;
+fn times(a: &Args, l: &Log) -> Result<(f64, Option<i32>), String> {
+    let h: f64 = match a.get("--half-life") {
+        Some(_) => a.num("--half-life", 0.0)?,
+        None => match l.measure_half_life() {
+            Some(h) => { eprintln!("Measured on your days: {}", if h == 0.0 { "your habits do not change noticeably, so all days count the same".into() } else { format!("old typing loses half its value in about {h} days") }); h }
+            None => 90.0,
+        },
+    };
     if !(h >= 0.0) { return Err("--half-life must be 0 or more days".into()) }
     let since = match a.get("--since") { None => None, Some(d) => Some(day::parse(d).ok_or(format!("--since: `{d}` is not a date like 2026-12-31"))?) };
     Ok((h, since))
 }
 fn load(p: &str, a: &Args) -> Result<Stats, String> {
-    let ((h, since), l) = (times(a)?, read(p)?);
+    let l = read(p)?;
+    let (h, since) = times(a, &l)?;
     let s = l.weighted(h, since);
     if s.total() == 0.0 { return Err(format!("{p} has no keys since {}", a.get("--since").unwrap_or_default())) }
     let n = l.days.range(since.unwrap_or(i32::MIN)..).count();
@@ -96,7 +104,9 @@ fn run(a: Vec<String>) -> Result<(), String> {
     match cmd.as_str() {
         "record" => {
             let r = Args::new(rest, &["--device"], &["--include-injected", "--service"])?;
-            let path = PathBuf::from(r.plain.first().map_or("keys.tsv", |s| s));
+            // systemd names the folder that the service may write
+            let state = std::env::var_os("STATE_DIRECTORY").filter(|_| r.get("--service").is_some());
+            let path = match (r.plain.first(), state) { (Some(p), _) => p.into(), (None, Some(d)) => PathBuf::from(d).join("keys.tsv"), _ => "keys.tsv".into() };
             let opts = r.opts.iter().flat_map(|(a, b)| [a.clone(), b.clone()]).collect();
             record::run(path, opts)
         }
@@ -134,7 +144,8 @@ fn run(a: Vec<String>) -> Result<(), String> {
         }
         "stats" => {
             let r = Args::new(rest, &with_time(&[]), &[])?;
-            let (l, (h, since)) = (read(r.plain.first().ok_or("stats <keys.tsv>")?)?, times(&r)?);
+            let l = read(r.plain.first().ok_or("stats <keys.tsv>")?)?;
+            let (h, since) = times(&r, &l)?;
             history(&l, h, since);
             show(&l.weighted(0.0, since));
             Ok(())
@@ -143,7 +154,7 @@ fn run(a: Vec<String>) -> Result<(), String> {
             let r = Args::new(rest, &[], &[])?;
             let p = r.plain.first().ok_or("scrub <keys.tsv> [min]")?;
             let min = r.plain.get(1).map_or(Ok(3.0), |m| m.parse().map_err(|_| "min must be a number"))?;
-            let _lock = record::lock(Path::new(p)).map_err(|e| format!("{e}; stop it first (service: sudo systemctl stop kbopt)"))?;
+            let _lock = record::lock(Path::new(p)).map_err(|e| format!("{e}; stop it first (service: sudo systemctl stop kbopt@$USER)"))?;
             let mut s = read(p)?;
             let (b, t) = s.scrub(min);
             s.save(Path::new(p)).map_err(|e| e.to_string())?;
@@ -187,18 +198,23 @@ fn run(a: Vec<String>) -> Result<(), String> {
     }
 }
 
-/// Where install.sh lets the service write.
-fn service_file() -> PathBuf { PathBuf::from(std::env::var("HOME").unwrap_or_default()).join(".local/share/kbopt/keys.tsv") }
+/// Where the service writes. Version 0.4 used the home folder.
+fn service_file() -> PathBuf {
+    let env = |n: &str| std::env::var(n).unwrap_or_default();
+    let p = Path::new("/var/lib/kbopt").join(env("USER")).join("keys.tsv");
+    let old = PathBuf::from(env("HOME")).join(".local/share/kbopt/keys.tsv");
+    if !p.parent().unwrap().exists() && old.exists() { old } else { p }
+}
 
 fn status(p: &Path) -> Result<(), String> {
-    if !p.parent().is_some_and(|d| d.as_os_str().is_empty() || d.exists()) { return Err(format!("{} does not exist; is the service installed?", p.parent().unwrap().display())) }
+    if !p.parent().is_some_and(|d| d.as_os_str().is_empty() || d.exists()) { return Err(format!("{} does not exist; start the service with: sudo systemctl enable --now kbopt@$USER", p.parent().unwrap().display())) }
     let running = record::lock(p).is_err();
     let paused = record::pause_file(p).exists();
     println!("recorder:  {}", match (running, paused) { (false, _) => "not running", (true, true) => "PAUSED (Ctrl+Alt+Shift+P to resume)", _ => "running" });
     println!("file:      {}", p.display());
-    if !p.exists() { println!("nothing saved yet; keys are saved once a minute"); return Ok(()) }
+    if !data::exists(p) { println!("nothing saved yet; keys are saved once a minute"); return Ok(()) }
     let (l, _) = Log::load(p).map_err(|e| format!("{}: {e}", p.display()))?;
-    let age = std::fs::metadata(p).and_then(|m| m.modified()).ok().and_then(|t| t.elapsed().ok()).map_or(0, |d| d.as_secs() / 60);
+    let age = [p, &data::part(p)].iter().filter_map(|p| std::fs::metadata(p).ok()?.modified().ok()).max().and_then(|t| t.elapsed().ok()).map_or(0, |d| d.as_secs() / 60);
     println!("today:     {} keys", l.days.get(&day::today()).map_or(0.0, |s| s.total()));
     println!("in total:  {} keys", l.total());
     println!("last save: {age} minutes ago (it saves only after new keys)");
@@ -215,6 +231,8 @@ fn learn(st: &Stats, l: &Layout, out: &str) -> Result<(), String> {
         println!("{:<18}{:>10.0}{:>10.0}{:>8.0}{:>12.0}{note}", t.name, t.before, t.value, t.sd, t.presses);
         w.set(t.name, t.value as f32);
     }
+    println!("\nalso allowed for, because they are slow on any layout (not part of the weights):");
+    for (n, v, sd) in &r.habits { println!("{n:<28}{v:>10.0}{sd:>8.0}") }
     w.set("base", r.base as f32);
     println!("\nbase time {:.0} ms; a pair that is 10 times as common is {:.0} ms faster", r.base, -r.frequency * std::f64::consts::LN_10);
     println!("typical error {:.0} ms (guessing the average for every pair: {:.0} ms)", r.error, r.plain_error);

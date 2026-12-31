@@ -1,0 +1,17 @@
+post_install() {
+  cat <<'EOF'
+To record your typing in the background:
+  sudo systemctl enable --now kbopt@$USER
+  kbopt status
+Press Ctrl+Alt+Shift+P to pause before you type a password in a browser or another window.
+The recording is /var/lib/kbopt/<user>/keys.tsv. Layouts to start from are in /usr/share/kbopt.
+EOF
+}
+
+post_upgrade() {
+  echo 'To use the new version now: sudo systemctl try-restart "kbopt@*"'
+}
+
+post_remove() {
+  echo 'Your recordings are still in /var/lib/kbopt.'
+}

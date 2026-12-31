@@ -214,6 +214,7 @@ weights! {
     // Comfort, in points; 1 point = one press of the index finger's home key
     points_ms = 10.0, 4.0, 25.0, Convention, "how many ms one comfort point is worth: 0 = only speed, higher = more comfort";
     effort = 1.0, 0.5, 1.5, Convention, "effort of each key pressed (grid of the Colemak Mod-DH model, see the .kb files)";
+    thumb = 1.0, 0.5, 2.0, Assumption, "effort of thumb keys, times the value in the .kb file. No study of thumb keys on split keyboards was found";
     sf_comfort = 1.0, 0.7, 1.5, Convention, "same finger, 2.5/3/4 points for 0/1/2 rows (Colemak Mod-DH model) x finger weakness";
     sfs = 0.2, 0.1, 0.5, Convention, "same finger with one key between, as a share of sf_comfort (Oxeylyzer 0.14, genkey 0.5)";
     repeat_comfort = 0.7, 0.0, 2.5, Convention, "same key twice x finger weakness (Oxeylyzer counts it like a same-finger pair)";

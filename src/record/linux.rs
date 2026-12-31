@@ -46,8 +46,14 @@ fn read_device(mut f: std::fs::File, rec: &Mutex<Recorder>, mods: &Mutex<Mods>) 
         let kind = u16::from_ne_bytes([b[w], b[w + 1]]);
         let code = u16::from_ne_bytes([b[w + 2], b[w + 3]]);
         let val = i32::from_ne_bytes(b[w + 4..].try_into().unwrap());
+        if kind == 0 && code == 3 {
+            // SYN_DROPPED: events were lost, so what we think is held may be wrong
+            *mods.lock().unwrap() = Mods::default();
+            rec.lock().unwrap().interrupt();
+            continue;
+        }
         if kind != 1 || val == 2 { continue } // only key events, no auto-repeat
-        let Some(n) = name(code) else { continue };
+        let Some(n) = name(code) else { if val == 1 { rec.lock().unwrap().interrupt() } continue };
         let mut m = mods.lock().unwrap();
         if m.update(n, val == 1) || val != 1 { continue }
         rec.lock().unwrap().press(n, m.mask(), ms);
@@ -80,7 +86,7 @@ pub fn listen(rec: Arc<Mutex<Recorder>>, opts: &[String]) -> Result<(), String> 
             }
         }
         if first && open.lock().unwrap().is_empty() {
-            return Err(format!("no readable keyboard found. {err}\nReading the keyboard needs root: sudo ./kbopt record keys.tsv"));
+            return Err(format!("no readable keyboard found. {err}\nReading the keyboard needs root: sudo kbopt record keys.tsv"));
         }
         first = false;
         if err != told { if !err.is_empty() { eprintln!("cannot read {err}") } told = err }

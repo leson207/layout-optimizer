@@ -20,7 +20,7 @@ macro_rules! terms {
 }
 terms!(presses, alternate, // only reported
     same_hand, row, same_finger, same_finger_far, repeat, layer_enter, mod_enter, tap_hold, // time
-    effort, sf_comfort, sfs_comfort, sfs, repeat_comfort, neighbour, stretch, scissor, redirect, weak_redirect, roll_in, roll_out, same_hand_hold, conflict, missing);
+    effort, thumb_effort, sf_comfort, sfs_comfort, sfs, repeat_comfort, neighbour, stretch, scissor, redirect, weak_redirect, roll_in, roll_out, same_hand_hold, conflict, missing);
 impl Terms {
     /// Extra ms compared with alternating hands and no layers.
     pub fn time(&self, w: &Weights) -> f32 {
@@ -28,7 +28,7 @@ impl Terms {
             + self.repeat * w.repeat + self.layer_enter * w.layer_enter + self.mod_enter * w.mod_enter + self.tap_hold * w.tap_hold
     }
     pub fn comfort(&self, w: &Weights) -> f32 {
-        self.effort * w.effort + self.sf_comfort * w.sf_comfort + self.sfs_comfort * w.sfs * w.sf_comfort + self.repeat_comfort * w.repeat_comfort
+        self.effort * w.effort + self.thumb_effort * w.thumb * w.effort + self.sf_comfort * w.sf_comfort + self.sfs_comfort * w.sfs * w.sf_comfort + self.repeat_comfort * w.repeat_comfort
             + self.neighbour * w.neighbour + self.stretch * w.stretch + self.scissor * w.scissor + self.redirect * w.redirect
             + self.weak_redirect * w.weak_redirect + self.roll_in * w.roll_in + self.roll_out * w.roll_out
             + self.same_hand_hold * w.same_hand_hold + self.conflict * w.conflict + self.missing * w.missing
@@ -73,7 +73,8 @@ impl Scorer<'_> {
     /// Cost of the key itself, whatever came before.
     pub fn unary(&self, s: State) -> Terms {
         let k = self.key(s.key);
-        let mut t = Terms { effort: k.effort, presses: 1.0, ..Default::default() };
+        let mut t = Terms { presses: 1.0, ..Default::default() };
+        effort(k, &mut t);
         let h = self.held(s);
         for o in h.list() {
             let o = self.key(*o);
@@ -109,7 +110,7 @@ impl Scorer<'_> {
         if rows < 2 { if kb.finger > ka.finger { t.roll_in += 1.0 } else { t.roll_out += 1.0 } }
     }
     fn enter(&self, h: &Held, i: usize, t: &mut Terms) {
-        t.effort += self.key(h.k[i]).effort;
+        effort(self.key(h.k[i]), t);
         t.presses += 1.0;
         if i == 0 && h.layer { t.layer_enter += 1.0 } else { t.mod_enter += 1.0 }
     }
@@ -144,6 +145,8 @@ impl Scorer<'_> {
         if a.key != b.key && ka.fid() == kb.fid() { Terms { sfs: 1.0, sfs_comfort: same_finger_points(ka, kb), ..Default::default() } } else { Terms::default() }
     }
 }
+
+fn effort(k: &Key, t: &mut Terms) { *(if k.finger == 4 { &mut t.thumb_effort } else { &mut t.effort }) += k.effort }
 
 /// Colemak Mod-DH: 2.5, 3 and 4 points for 0, 1 and 2 rows apart, times the finger factor.
 fn same_finger_points(a: &Key, b: &Key) -> f32 {
@@ -270,9 +273,10 @@ pub fn evaluate(l: &Layout, st: &Stats, w: &Weights) -> Result<Report, String> {
     Ok(r)
 }
 
-/// How often each layout wins when every weight is drawn at random from its plausible range.
-pub fn robustness(rs: &[Report], w: &Weights, rounds: usize) -> Vec<f64> {
-    let mut wins = vec![0usize; rs.len()];
+/// Draws every weight at random from its plausible range. For each layout: how often it is the best
+/// (%), and how much worse than the best it is on average (%).
+pub fn robustness(rs: &[Report], w: &Weights, rounds: usize) -> Vec<(f64, f64)> {
+    let (mut wins, mut loss) = (vec![0usize; rs.len()], vec![0.0; rs.len()]);
     let mut x = 88172645463325252u64;
     for _ in 0..rounds {
         let mut v = w.clone();
@@ -284,10 +288,12 @@ pub fn robustness(rs: &[Report], w: &Weights, rounds: usize) -> Vec<f64> {
             let (lo, hi) = if c == d || d == 0.0 { (i.lo, i.hi) } else { (c * 0.8, c * 1.25) };
             v.set(i.name, lo + (hi - lo) * u);
         }
-        let best = (0..rs.len()).min_by(|a, b| rs[*a].t.cost(&v).total_cmp(&rs[*b].t.cost(&v))).unwrap();
+        let c: Vec<f64> = rs.iter().map(|r| r.t.cost(&v) as f64).collect();
+        let best = (0..c.len()).min_by(|a, b| c[*a].total_cmp(&c[*b])).unwrap();
         wins[best] += 1;
+        for i in 0..c.len() { loss[i] += (c[i] / c[best] - 1.0) * 100.0 }
     }
-    wins.iter().map(|n| *n as f64 / rounds as f64 * 100.0).collect()
+    wins.iter().zip(loss).map(|(n, l)| (*n as f64 / rounds as f64 * 100.0, l / rounds as f64)).collect()
 }
 
 /// Side-by-side table; percentages are relative to the first column.
@@ -310,9 +316,11 @@ pub fn table(names: &[String], rs: &[Report], w: &Weights) -> String {
     if many {
         let win = robustness(rs, w, 4000);
         o += &format!("{:<40}", "best when weights vary, % of 4000 tries");
-        for x in &win { o += &format!("{:>16}", format!("{x:.0}%")) }
+        for x in &win { o += &format!("{:>16}", format!("{:.0}%", x.0)) }
+        o += &format!("\n{:<40}", "  worse than the best of these by");
+        for x in &win { o += &format!("{:>16}", format!("{:.1}%", x.1)) }
         o.push('\n');
-        let top = win.iter().cloned().fold(0.0, f64::max);
+        let top = win.iter().map(|x| x.0).fold(0.0, f64::max);
         let mut c: Vec<f64> = rs.iter().map(|r| r.cost).collect();
         c.sort_by(f64::total_cmp);
         if top < 90.0 || c[1] / c[0] < 1.01 { o += "  -> TOO CLOSE TO CALL between the leaders: the evidence does not pick a single winner\n" }
@@ -339,7 +347,7 @@ pub fn table(names: &[String], rs: &[Report], w: &Weights) -> String {
     row("Cannot be typed", &|r| p(r.t.missing));
     row("\nother:", &|_| String::new());
     row("Same-finger %, as layout sites count it", &|r| format!("{:.2}", r.sfb_web));
-    row("Key effort, points per symbol", &|r| format!("{:.2}", r.t.effort));
+    row("Key effort, points per symbol", &|r| format!("{:.2}", r.t.effort + r.t.thumb_effort));
     row("Left hand share, %", &|r| p(r.finger[..5].iter().sum::<f64>() as f32));
     for (i, f) in ["pinky", "ring", "middle", "index", "thumb"].iter().enumerate() {
         row(&format!("  {f} left / right, %"), &|r| format!("{:.1} / {:.1}", r.finger[i] * 100.0, r.finger[i + 5] * 100.0));

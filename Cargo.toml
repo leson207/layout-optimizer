@@ -1,8 +1,9 @@
 [package]
 name = "kbopt"
-version = "0.4.0"
+version = "0.6.0"
 rust-version = "1.89"
 edition = "2021"
+license = "MIT"
 description = "Record your own typing statistics and optimize a keyboard layout across layers"
 
 [dependencies]

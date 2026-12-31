@@ -1,0 +1,45 @@
+# Maintainer: YOUR NAME <YOUR EMAIL>
+
+pkgname=kbopt
+pkgver=0.6.0
+pkgrel=1
+pkgdesc='Record how you type and optimize every layer of a keyboard layout for it'
+arch=('x86_64')
+url='https://github.com/OWNER/kbopt'
+license=('MIT')
+depends=('glibc' 'libgcc' 'systemd')
+makedepends=('cargo')
+optdepends=('libnotify: desktop message when the recorder is paused or resumed')
+install=kbopt.install
+source=("$pkgname-$pkgver.tar.gz::$url/archive/refs/tags/v$pkgver.tar.gz")
+sha256sums=('RUN updpkgsums')
+
+prepare() {
+  cd "$pkgname-$pkgver"
+  export RUSTUP_TOOLCHAIN=stable
+  cargo fetch --locked --target "$(rustc --print host-tuple)"
+}
+
+build() {
+  cd "$pkgname-$pkgver"
+  export RUSTUP_TOOLCHAIN=stable
+  export CARGO_TARGET_DIR=target
+  cargo build --frozen --release
+}
+
+check() {
+  cd "$pkgname-$pkgver"
+  export RUSTUP_TOOLCHAIN=stable
+  export CARGO_TARGET_DIR=target
+  cargo test --frozen --release
+}
+
+package() {
+  cd "$pkgname-$pkgver"
+  install -Dm755 target/release/kbopt -t "$pkgdir/usr/bin"
+  install -Dm644 service/kbopt@.service -t "$pkgdir/usr/lib/systemd/system"
+  install -Dm644 README.md -t "$pkgdir/usr/share/doc/$pkgname"
+  install -Dm644 LICENSE -t "$pkgdir/usr/share/licenses/$pkgname"
+  install -dm755 "$pkgdir/usr/share/$pkgname"
+  cp -r --no-preserve=ownership compare data layouts templates "$pkgdir/usr/share/$pkgname"
+}

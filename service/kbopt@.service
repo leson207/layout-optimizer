@@ -1,0 +1,55 @@
+# Counts key sequences for the kbopt layout optimizer. The part after @ is the person whose typing it
+# records, for example: sudo systemctl enable --now kbopt@$USER
+[Unit]
+Description=kbopt typing recorder for %i (pause: Ctrl+Alt+Shift+P)
+# The service that install.sh made in version 0.4.
+Conflicts=kbopt.service
+StartLimitIntervalSec=120
+StartLimitBurst=10
+
+[Service]
+# Writes /var/lib/kbopt/<user>/keys.tsv.
+ExecStart=/usr/bin/kbopt record --service
+StateDirectory=kbopt/%i
+StateDirectoryMode=0700
+Restart=on-failure
+RestartSec=5
+
+# It runs as that person, not as root. Only this service may read the keyboard, not their other programs.
+User=%i
+SupplementaryGroups=input
+DevicePolicy=closed
+DeviceAllow=char-input r
+DeviceAllow=char-pts r
+DeviceAllow=char-tty r
+
+# No network, no view of home folders, and it can write only its own folder.
+# /run/user stays visible for the desktop message when you pause.
+PrivateNetwork=yes
+RestrictAddressFamilies=AF_UNIX
+IPAddressDeny=any
+ProtectSystem=strict
+ProtectHome=read-only
+InaccessiblePaths=-/home -/root
+PrivateTmp=yes
+UMask=0077
+Nice=5
+
+CapabilityBoundingSet=
+NoNewPrivileges=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+ProtectClock=yes
+ProtectHostname=yes
+RestrictNamespaces=yes
+RestrictRealtime=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
+SystemCallArchitectures=native
+SystemCallFilter=@system-service
+
+[Install]
+WantedBy=multi-user.target
