@@ -1,0 +1,22 @@
+board sofle
+
+layer 0
+home  end   left  down  right tab      *     bspc  up    =     esc   del
+)     w     l     y     p     b        z     f     o     u     '     :
+_     c     r     s     t     g        m     n     e     i     a     (
+--    q     j     v     d     k        x     h     /     ,     .     --
+            --    --    --    spc   ent      --    --    --    --    --
+
+layer 1 hold RT0
+--    --    --    --    --    --       --    --    f7    f8    f9    --
+--    --    --    --    --    --       --    --    f4    f5    f6    --
+--    --    --    ^     pgup  --       --    --    f1    f2    f3    --
+--    --    --    --    pgdn  --       --    --    --    --    --    --
+            --    --    --    @     --       --    --    --    --    --
+
+layer 2 hold RT1
+f10   f11   f12   --    --    --       --    $     --    --    --    --
+--    <     >     `     +     &        --    7     8     9     --    --
+--    [     ]     "     #     !        %     4     5     6     ;     --
+--    {     }     |     0     ?        ~     1     2     3     --    --
+            --    --    --    -     \        --    --    --    --    --

@@ -106,7 +106,7 @@ The optimizer minimizes both together; `points_ms` sets the exchange rate (0 = o
 
 When you score several layouts, kbopt also draws all weights at random from their ranges 4,000 times and shows how often each layout wins. It also shows how much worse than the best each one is on average. If no layout wins clearly it prints TOO CLOSE TO CALL.
 
-**A layout is only as good as its data.** `compare/kbopt.txt` was made from code and documentation. On that kind of text it scores 3% better than Enthium v15, but on plain English 10% worse. Use your own recording, not our example. kbopt also has a home advantage in its own score; no other tool has judged its layouts yet.
+**A layout is only as good as its data.** `compare/kbopt.txt` was made from code and documentation. On that kind of text it scores 3% better than Enthium v15, but on plain English 10% worse. Use your own recording, not our example. To compare known layouts fairly, first run `optimize` on each `compare/*.wish.txt` with your data: the finished files there were filled from different texts, and that alone can change the order. kbopt also has a home advantage in its own score; no other tool has judged its layouts yet.
 
 Every symbol is scored as the keys you really press: layer key or Shift first, then the key. A hold is paid for once, when it starts. If the thumb that held a layer is needed next, that counts as the same finger twice.
 
