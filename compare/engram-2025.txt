@@ -1,0 +1,22 @@
+board sofle
+
+layer 0
+del   esc   :     _     /     tab      left  down  up    right home  end
+=     b     y     o     u     '        "     d     n     g     v     q
+`     h     i     a     e     ,        .     t     r     s     c     z
+--    k     j     x     w     -        ?     m     l     f     p     --
+            --    --    --    bspc  --       --    spc   --    --    --
+
+layer 1 hold LT4
+--    --    --    --    --    --       --    <     >     --    --    --
+--    --    %     |     @     --       !     7     8     9     ~     --
+--    ;     (     )     #     --       \     4     5     6     [     ]
+--    {     }     ^     *     $        &     1     2     3     +     --
+            --    --    --    --    --       0     ent   --    --    --
+
+layer 2 hold RT0
+--    --    --    --    --    --       f7    f8    f9    --    --    --
+--    --    --    --    --    --       f4    f5    f6    --    --    --
+f10   f11   f12   --    pgup  --       f1    f2    f3    --    --    --
+--    --    --    --    pgdn  --       --    --    --    --    --    --
+            --    --    --    --    --       --    --    --    --    --

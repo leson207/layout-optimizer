@@ -1,0 +1,52 @@
+# Counts key sequences for the kbopt layout optimizer. install.sh fills in @USER@, @UID@ and @DATA@.
+[Unit]
+Description=kbopt typing recorder for @USER@ (pause: Ctrl+Alt+Shift+P)
+# Starts when you log in and stops when you log out.
+BindsTo=user@@UID@.service
+After=user@@UID@.service
+StartLimitIntervalSec=0
+
+[Service]
+ExecStart=/usr/local/bin/kbopt record --service @DATA@/keys.tsv
+Restart=on-failure
+RestartSec=5
+# Lets it show a message when you pause or resume.
+Environment=DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/@UID@/bus
+
+# It runs as you, not as root. Only this service may read the keyboard, not your other programs.
+User=@USER@
+SupplementaryGroups=input
+DevicePolicy=closed
+DeviceAllow=char-input r
+DeviceAllow=char-pts r
+DeviceAllow=char-tty r
+
+# No network, and it can write only its own folder.
+PrivateNetwork=yes
+RestrictAddressFamilies=AF_UNIX
+IPAddressDeny=any
+ProtectSystem=strict
+ProtectHome=read-only
+ReadWritePaths=@DATA@
+PrivateTmp=yes
+UMask=0077
+Nice=5
+
+CapabilityBoundingSet=
+NoNewPrivileges=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+ProtectClock=yes
+ProtectHostname=yes
+RestrictNamespaces=yes
+RestrictRealtime=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
+SystemCallArchitectures=native
+SystemCallFilter=@system-service
+
+[Install]
+WantedBy=user@@UID@.service

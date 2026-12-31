@@ -1,0 +1,22 @@
+board sofle
+
+layer 0
+del   home  end   up    esc   tab      |     v     =     x     z     q
+(     -     left  down  right ,        k     f     b     l     "     j
+.     bspc  i     e     o     _        h     s     n     r     c     g
+--    /     y     u     a     :        m     d     p     `     w     --
+            --    --    --    spc   --       t     --    --    --    --
+
+layer 1 hold LT4
+--    --    --    --    --    --       --    --    --    --    --    --
+--    --    f7    f8    f9    --       --    pgup  --    --    --    --
+--    --    f4    f5    f6    --       --    pgdn  f10   f11   f12   --
+--    --    f1    f2    f3    --       --    --    --    --    --    --
+            --    --    --    --    --       --    --    --    --    --
+
+layer 2 hold RT1
+--    --    $     <     >     --       --    --    --    --    --    --
+--    %     7     8     9     ?        --    !     '     +     ~     --
+--    ;     4     5     6     @        ^     )     #     [     ]     --
+--    &     1     2     3     \        --    *     {     }     --    --
+            --    --    --    ent   0        --    --    --    --    --

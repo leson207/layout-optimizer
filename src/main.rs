@@ -1,0 +1,275 @@
+mod data;
+mod day;
+mod fit;
+mod keys;
+mod model;
+mod opt;
+mod record;
+mod score;
+
+use data::{Log, Stats};
+use model::{Layout, Weights};
+use std::path::{Path, PathBuf};
+
+const HELP: &str = "kbopt: record how you type, then optimize a keyboard layout across all its layers
+
+  kbopt record [keys.tsv]                      count your key sequences until Ctrl+C
+      --device <path>        Linux: read only this /dev/input device
+      --include-injected     Windows: also count keys sent by other programs (kanata, AutoHotkey)
+      --service              for the background service: remember a pause, show desktop messages and
+                             stop while the screen is locked (Linux)
+  kbopt status [keys.tsv]                      is the recorder running, and how much is recorded
+  kbopt import <keys.tsv> <text files...>      make key data from existing text or code
+  kbopt merge <new.tsv> <keys files...>        join recordings, each day kept apart
+  kbopt stats <keys.tsv>                       what is in a recording
+  kbopt scrub <keys.tsv> [min]                 forget sequences seen fewer than min (3) times
+  kbopt score <keys.tsv> <layout files...>     measure layouts side by side
+  kbopt fit <keys.tsv> <layout file>           learn your own key times; give the layout you recorded with
+      -o <file>              write the weights here (default my-weights.txt)
+  kbopt optimize <keys.tsv> <layout file>      fill in / improve the wanted layout
+      -o <file>              write the result here (default optimized.txt)
+      --seconds <n>          search time (default 60)
+      --threads <n>  --seed <n>
+      --thumb-letters  --layer-letters   allow letters on thumb keys / above layer 0
+      --tap-hold             layer keys may also type a symbol when tapped
+      --search ils           Oxeylyzer's search method instead of simulated annealing
+  kbopt weights                                print the scoring weights, their ranges and sources
+
+  score and optimize accept --weights <file>.
+  stats, fit, score and optimize accept:
+      --half-life <days>     typing this many days before the newest day counts half (default 90, 0 = all equal)
+      --since <YYYY-MM-DD>   leave out older days, for example from before you changed your layout";
+
+fn main() {
+    // let `kbopt stats | head` end quietly
+    #[cfg(unix)]
+    unsafe { libc::signal(libc::SIGPIPE, libc::SIG_DFL); }
+    if let Err(e) = run(std::env::args().skip(1).collect()) { eprintln!("error: {e}"); std::process::exit(1) }
+}
+
+/// Splits `--name value` options from plain arguments.
+struct Args { plain: Vec<String>, opts: Vec<(String, String)> }
+impl Args {
+    fn new(a: &[String], with_value: &[&str], flags: &[&str]) -> Result<Args, String> {
+        let mut r = Args { plain: vec![], opts: vec![] };
+        let mut it = a.iter();
+        while let Some(x) = it.next() {
+            if with_value.contains(&x.as_str()) { r.opts.push((x.clone(), it.next().ok_or(format!("{x} needs a value"))?.clone())) }
+            else if flags.contains(&x.as_str()) { r.opts.push((x.clone(), String::new())) }
+            else if x.starts_with('-') { return Err(format!("unknown option {x}")) }
+            else { r.plain.push(x.clone()) }
+        }
+        Ok(r)
+    }
+    fn get(&self, n: &str) -> Option<&str> { self.opts.iter().find(|o| o.0 == n).map(|o| o.1.as_str()) }
+    fn num<T: std::str::FromStr>(&self, n: &str, d: T) -> Result<T, String> { self.get(n).map_or(Ok(d), |v| v.parse().map_err(|_| format!("{n}: `{v}` is not a number"))) }
+}
+
+/// Options shared by every command that reads a recording.
+const TIME: [&str; 2] = ["--half-life", "--since"];
+fn with_time(o: &[&'static str]) -> Vec<&'static str> { o.iter().chain(&TIME).copied().collect() }
+
+fn read(p: &str) -> Result<Log, String> {
+    let (l, undated) = Log::load(Path::new(p)).map_err(|e| format!("{p}: {e}"))?;
+    if l.total() == 0.0 { return Err(format!("{p} has no keys in it")) }
+    if let Some(d) = undated { eprintln!("note: {p} has no dates; all of it counts as typed on {}", day::format(d)) }
+    Ok(l)
+}
+fn times(a: &Args) -> Result<(f64, Option<i32>), String> {
+    let h: f64 = a.num("--half-life", 90.0)?;
+    if !(h >= 0.0) { return Err("--half-life must be 0 or more days".into()) }
+    let since = match a.get("--since") { None => None, Some(d) => Some(day::parse(d).ok_or(format!("--since: `{d}` is not a date like 2026-12-31"))?) };
+    Ok((h, since))
+}
+fn load(p: &str, a: &Args) -> Result<Stats, String> {
+    let ((h, since), l) = (times(a)?, read(p)?);
+    let s = l.weighted(h, since);
+    if s.total() == 0.0 { return Err(format!("{p} has no keys since {}", a.get("--since").unwrap_or_default())) }
+    let n = l.days.range(since.unwrap_or(i32::MIN)..).count();
+    if n > 1 && h > 0.0 { eprintln!("{n} days or months of typing; typing from {h} days before the newest counts half (--half-life)") }
+    Ok(s)
+}
+
+fn run(a: Vec<String>) -> Result<(), String> {
+    let Some(cmd) = a.first() else { println!("{HELP}"); return Ok(()) };
+    let rest = &a[1..];
+    match cmd.as_str() {
+        "record" => {
+            let r = Args::new(rest, &["--device"], &["--include-injected", "--service"])?;
+            let path = PathBuf::from(r.plain.first().map_or("keys.tsv", |s| s));
+            let opts = r.opts.iter().flat_map(|(a, b)| [a.clone(), b.clone()]).collect();
+            record::run(path, opts)
+        }
+        "status" => {
+            let r = Args::new(rest, &[], &[])?;
+            status(&r.plain.first().map_or_else(service_file, PathBuf::from))
+        }
+        "import" => {
+            let r = Args::new(rest, &[], &[])?;
+            let [out, files @ ..] = r.plain.as_slice() else { return Err("import <keys.tsv> <text files...>".into()) };
+            if files.is_empty() || Path::new(out).exists() { return Err("import needs a new keys.tsv and at least one text file".into()) }
+            let mut s = Stats::default();
+            for f in files { s.import_text(&String::from_utf8_lossy(&std::fs::read(f).map_err(|e| format!("{f}: {e}"))?)) }
+            println!("{} symbols from {} files", s.total(), files.len());
+            let mut l = Log::default();
+            *l.day(day::today()) = s;
+            l.save(Path::new(out)).map_err(|e| e.to_string())?;
+            Ok(())
+        }
+        "merge" => {
+            let r = Args::new(rest, &[], &[])?;
+            let [out, files @ ..] = r.plain.as_slice() else { return Err("merge <new.tsv> <keys files...>".into()) };
+            if files.is_empty() || Path::new(out).exists() { return Err("merge needs a new file name and at least one recording".into()) }
+            let mut l = Log::default();
+            let mut seen = vec![];
+            for f in files {
+                let real = std::fs::canonicalize(f).map_err(|e| format!("{f}: {e}"))?;
+                if seen.contains(&real) { return Err(format!("{f} is listed twice")) }
+                seen.push(real);
+                l.merge(&read(f)?);
+            }
+            println!("{} keys on {} days, {} to {}", l.total(), l.days.len(), day::format(*l.days.keys().next().unwrap()), day::format(*l.days.keys().next_back().unwrap()));
+            l.compact();
+            l.save(Path::new(out)).map_err(|e| format!("{out}: {e}"))
+        }
+        "stats" => {
+            let r = Args::new(rest, &with_time(&[]), &[])?;
+            let (l, (h, since)) = (read(r.plain.first().ok_or("stats <keys.tsv>")?)?, times(&r)?);
+            history(&l, h, since);
+            show(&l.weighted(0.0, since));
+            Ok(())
+        }
+        "scrub" => {
+            let r = Args::new(rest, &[], &[])?;
+            let p = r.plain.first().ok_or("scrub <keys.tsv> [min]")?;
+            let min = r.plain.get(1).map_or(Ok(3.0), |m| m.parse().map_err(|_| "min must be a number"))?;
+            let _lock = record::lock(Path::new(p)).map_err(|e| format!("{e}; stop it first (service: sudo systemctl stop kbopt)"))?;
+            let mut s = read(p)?;
+            let (b, t) = s.scrub(min);
+            s.save(Path::new(p)).map_err(|e| e.to_string())?;
+            println!("removed {b} rare pairs and {t} rare triples");
+            Ok(())
+        }
+        "score" => {
+            let r = Args::new(rest, &with_time(&["--weights"]), &[])?;
+            let [d, files @ ..] = r.plain.as_slice() else { return Err("score <keys.tsv> <layout files...>".into()) };
+            if files.is_empty() { return Err("no layout file given".into()) }
+            compare(&load(d, &r)?, &Weights::load(r.get("--weights"))?, files)
+        }
+        "optimize" => {
+            let r = Args::new(rest, &with_time(&["-o", "--seconds", "--threads", "--seed", "--weights", "--search"]), &["--thumb-letters", "--layer-letters", "--tap-hold"])?;
+            let [d, f] = r.plain.as_slice() else { return Err("optimize <keys.tsv> <layout file>".into()) };
+            let (st, w, l) = (load(d, &r)?, Weights::load(r.get("--weights"))?, Layout::load(f)?);
+            let cpus = std::thread::available_parallelism().map_or(1, |n| n.get());
+            let o = opt::Options { seconds: r.num("--seconds", 60.0)?, threads: r.num("--threads", cpus)?.max(1), seed: r.num("--seed", 1)?, thumb_letters: r.get("--thumb-letters").is_some(), layer_letters: r.get("--layer-letters").is_some(),
+                tap_hold: r.get("--tap-hold").is_some(), ils: match r.get("--search") { None | Some("sa") => false, Some("ils") => true, Some(x) => return Err(format!("--search {x}: use sa or ils")) } };
+            if !st.uni.contains_key("bspc") { eprintln!("note: this data has no Backspace, so it comes from text. Using rough guesses for editing keys.") }
+            let out = r.get("-o").unwrap_or("optimized.txt").to_string();
+            if out == *f { return Err("-o would overwrite the wanted layout".into()) }
+            let (best, log, near) = opt::optimize(&l, &st, &w, &o)?;
+            println!("Independent runs, best first (cost in ms per symbol):");
+            for x in log.iter().take(6) { println!("  {x}") }
+            println!("  {} of {} runs came within 1% of the best", near, log.len());
+            std::fs::write(&out, best.render()).map_err(|e| format!("{out}: {e}"))?;
+            println!("\n{}\nwritten to {out}\n", best.render());
+            // The wanted layout is only a fair comparison when it is complete.
+            let whole = l.cells.iter().flatten().all(|c| *c != model::Cell::Open) && !l.holds.contains(&model::Hold::Auto);
+            compare(&st, &w, &if whole { vec![f.clone(), out] } else { vec![out] })
+        }
+        "fit" => {
+            let r = Args::new(rest, &with_time(&["-o"]), &[])?;
+            let [d, f] = r.plain.as_slice() else { return Err("fit <keys.tsv> <layout you recorded with>".into()) };
+            learn(&load(d, &r)?, &Layout::load(f)?, r.get("-o").unwrap_or("my-weights.txt"))
+        }
+        "weights" => { print!("{}", Weights::default().describe()); Ok(()) }
+        "help" | "-h" | "--help" => { println!("{HELP}"); Ok(()) }
+        x => Err(format!("unknown command {x}\n\n{HELP}")),
+    }
+}
+
+/// Where install.sh lets the service write.
+fn service_file() -> PathBuf { PathBuf::from(std::env::var("HOME").unwrap_or_default()).join(".local/share/kbopt/keys.tsv") }
+
+fn status(p: &Path) -> Result<(), String> {
+    if !p.parent().is_some_and(|d| d.as_os_str().is_empty() || d.exists()) { return Err(format!("{} does not exist; is the service installed?", p.parent().unwrap().display())) }
+    let running = record::lock(p).is_err();
+    let paused = record::pause_file(p).exists();
+    println!("recorder:  {}", match (running, paused) { (false, _) => "not running", (true, true) => "PAUSED (Ctrl+Alt+Shift+P to resume)", _ => "running" });
+    println!("file:      {}", p.display());
+    if !p.exists() { println!("nothing saved yet; keys are saved once a minute"); return Ok(()) }
+    let (l, _) = Log::load(p).map_err(|e| format!("{}: {e}", p.display()))?;
+    let age = std::fs::metadata(p).and_then(|m| m.modified()).ok().and_then(|t| t.elapsed().ok()).map_or(0, |d| d.as_secs() / 60);
+    println!("today:     {} keys", l.days.get(&day::today()).map_or(0.0, |s| s.total()));
+    println!("in total:  {} keys", l.total());
+    println!("last save: {age} minutes ago (it saves only after new keys)");
+    Ok(())
+}
+
+fn learn(st: &Stats, l: &Layout, out: &str) -> Result<(), String> {
+    let mut w = Weights::default();
+    let r = fit::fit(st, l, &w)?;
+    println!("{} timed pairs. Times in ms; +- is one standard deviation.\n", r.pairs);
+    println!("{:<18}{:>10}{:>10}{:>8}{:>12}", "", "published", "you", "+-", "seen");
+    for t in &r.terms {
+        let note = if t.presses < 200.0 { "  too few, mostly the published value" } else { "" };
+        println!("{:<18}{:>10.0}{:>10.0}{:>8.0}{:>12.0}{note}", t.name, t.before, t.value, t.sd, t.presses);
+        w.set(t.name, t.value as f32);
+    }
+    w.set("base", r.base as f32);
+    println!("\nbase time {:.0} ms; a pair that is 10 times as common is {:.0} ms faster", r.base, -r.frequency * std::f64::consts::LN_10);
+    println!("typical error {:.0} ms (guessing the average for every pair: {:.0} ms)", r.error, r.plain_error);
+    if r.error > r.plain_error * 0.97 { println!("The terms explain almost nothing here. Is this the layout you recorded with?") }
+    std::fs::write(out, w.describe()).map_err(|e| format!("{out}: {e}"))?;
+    println!("written to {out}; use it with --weights {out}");
+    Ok(())
+}
+
+fn compare(st: &Stats, w: &Weights, files: &[String]) -> Result<(), String> {
+    let mut rs = vec![];
+    for f in files { rs.push(score::evaluate(&Layout::load(f)?, st, w).map_err(|e| format!("{f}: {e}"))?) }
+    let names: Vec<String> = files.iter().map(|f| Path::new(f).file_stem().unwrap_or_default().to_string_lossy().into_owned()).collect();
+    println!("{}", score::table(&names, &rs, w));
+    for (n, r) in names.iter().zip(&rs) {
+        if !r.missing.is_empty() { println!("{n} cannot type: {}", r.missing.iter().take(12).map(|m| m.0.as_str()).collect::<Vec<_>>().join(" ")) }
+    }
+    Ok(())
+}
+
+fn show(s: &Stats) {
+    let n = s.total();
+    println!("{} keys, {} different, {} pairs, {} triples", s.total(), s.uni.len(), s.bi.len(), s.tri.len());
+    println!("{}", match s.total() as u64 { 0..=19_999 => "Rough: aim for at least 20,000 keys before trusting an optimized layout.", 20_000..=99_999 => "Usable. Rare symbols still move around until about 100,000 keys.", _ => "Plenty of data." });
+    let timed: f64 = s.bi.values().map(|p| p.timed()).sum();
+    if timed > 0.0 {
+        let mean = s.bi.values().filter_map(|p| Some(p.median()? * p.timed())).sum::<f64>() / timed;
+        println!("typical time between keys: {mean:.0} ms ({timed} timed)");
+    }
+    let mut u: Vec<_> = s.uni.iter().collect();
+    u.sort_by(|a, b| b.1.total_cmp(a.1).then(a.0.cmp(b.0)));
+    let top = |f: &dyn Fn(&str) -> bool| u.iter().filter(|x| f(x.0)).take(20).map(|(t, c)| format!("{t} {:.2}%", **c as f64 / n * 100.0)).collect::<Vec<_>>().join("  ");
+    println!("\nletters:   {}", top(&|t| keys::is_letter(t)));
+    println!("shortcuts: {}", top(&|t| keys::parse_token(t).0 & !keys::S != 0));
+    println!("the rest:  {}", top(&|t| !keys::is_letter(t) && keys::parse_token(t).0 & !keys::S == 0 && !t.starts_with("S-")));
+    let mut slow: Vec<_> = s.bi.iter().filter(|(_, v)| v.timed() >= 20.0).filter_map(|(k, v)| Some((v.median()?, k))).collect();
+    slow.sort_by(|a, b| b.0.total_cmp(&a.0));
+    if !slow.is_empty() { println!("slowest common pairs: {}", slow.iter().take(12).map(|(m, k)| format!("{} {} {m:.0}ms", k.0, k.1)).collect::<Vec<_>>().join(", ")) }
+}
+
+/// One line per month, so that changing habits are visible.
+fn history(l: &Log, half_life: f64, since: Option<i32>) {
+    let mut months: std::collections::BTreeMap<String, (Stats, f64, usize)> = Default::default();
+    for (d, s) in l.days.range(since.unwrap_or(i32::MIN)..) {
+        let e = months.entry(day::format(*d)[..7].to_string()).or_default();
+        e.0.add(s, 1.0);
+        e.1 += s.total() * l.weight(*d, half_life);
+        e.2 += 1;
+    }
+    let all: f64 = months.values().map(|m| m.1).sum();
+    println!("{:<9}{:>10}{:>13}{:>12}{:>17}", "month", "keys", "ms per key", "Backspace", "share of weight");
+    for (m, (s, w, _)) in &months {
+        let t: f64 = s.bi.values().map(|p| p.timed()).sum();
+        let ms = s.bi.values().filter_map(|p| Some(p.median()? * p.timed())).sum::<f64>() / t;
+        println!("{m:<9}{:>10}{:>13}{:>11.1}%{:>16.0}%", s.total(), if t > 0.0 { format!("{ms:.0}") } else { "-".into() }, s.uni.get("bspc").unwrap_or(&0.0) / s.total() * 100.0, w / all * 100.0);
+    }
+    println!();
+}

@@ -1,0 +1,604 @@
+//! Simulated annealing over all layers at once. A symbol may sit on any open cell of any layer,
+//! and shifted symbols may also stay off the layout and be typed as Shift + their base key.
+use crate::data::Stats;
+use crate::keys;
+use crate::model::*;
+use crate::score::*;
+use std::collections::HashMap;
+
+pub struct Options { pub seconds: f64, pub threads: usize, pub seed: u64, pub thumb_letters: bool, pub layer_letters: bool,
+    /// layer keys may also type a symbol when tapped
+    pub tap_hold: bool,
+    /// iterated local search instead of annealing
+    pub ils: bool }
+
+const POOL: u16 = u16::MAX;
+const NONE: u16 = u16::MAX;
+
+struct Rng(u64);
+impl Rng {
+    fn next(&mut self) -> u64 {
+        self.0 = self.0.wrapping_add(0x9E37_79B9_7F4A_7C15);
+        let mut z = self.0;
+        z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+        z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+        z ^ (z >> 31)
+    }
+    fn below(&mut self, n: usize) -> usize { ((self.next() >> 32) * n as u64 >> 32) as usize }
+    fn unit(&mut self) -> f64 { (self.next() >> 11) as f64 / (1u64 << 53) as f64 }
+}
+
+struct Tok { sym: u16, mods: u8 }
+
+/// The data side: which symbols exist and how often sequences occur (independent of hold keys).
+struct Problem<'a> {
+    l: &'a Layout,
+    w: &'a Weights,
+    syms: Vec<String>,
+    /// base symbol for shifted ones, else NONE
+    base: Vec<u16>,
+    /// the reverse: `1` -> `!`
+    shifted: Vec<u16>,
+    toks: Vec<Tok>,
+    uni: Vec<(f32, f32)>, // weight, weight at sequence start
+    /// a, b, weight, is_skip
+    pairs: Vec<(u16, u16, f32, bool)>,
+    tris: Vec<([u16; 3], f32)>,
+    learn: Vec<(u16, u16, i32, i32)>,
+    /// for each symbol: touched items by kind
+    by_sym: Vec<Touch>,
+    modsets: Vec<u8>,
+    mod_ix: [u8; 16],
+    nkeys: usize,
+    letter: Vec<bool>,
+}
+#[derive(Default, Clone)]
+struct Touch { toks: Vec<u32>, pairs: Vec<u32>, tris: Vec<u32>, learn: Vec<u32> }
+
+/// Shares for keys that plain text cannot contain, used only when the data has no Backspace.
+/// Backspace: 6.5% in a one-year Linux log (daniel.haxx.se, 2015). The others are guesses; people differ a lot.
+const EDITING: &[(&str, f64)] = &[("bspc", 0.065), ("left", 0.008), ("right", 0.008), ("up", 0.01), ("down", 0.012), ("esc", 0.005),
+    ("tab", 0.005), ("del", 0.002), ("home", 0.002), ("end", 0.003), ("pgup", 0.001), ("pgdn", 0.001)];
+
+impl<'a> Problem<'a> {
+    fn letter_ok(&self, s: u16, o: &Options) -> bool {
+        let s = s as usize;
+        (o.layer_letters || s < self.nkeys) && (o.thumb_letters || self.l.board.keys[s % self.nkeys].finger < 4)
+    }
+    fn new(l: &'a Layout, st: &Stats, w: &'a Weights) -> Result<Self, String> {
+        let mut syms: Vec<String> = keys::default_symbols();
+        let total = st.total().max(1e-9);
+        for s in keys::OPTIONAL {
+            if st.uni.iter().any(|(t, _)| keys::parse_token(t).1 == *s) || l.cells.iter().flatten().any(|c| c.sym() == Some(s)) { syms.push(s.to_string()) }
+        }
+        syms.retain(|s| !l.skip.contains(s));
+        let ix: HashMap<&str, u16> = syms.iter().enumerate().map(|(i, s)| (s.as_str(), i as u16)).collect();
+        let base: Vec<u16> = syms.iter().map(|s| keys::unshift(s).and_then(|u| ix.get(u.as_str()).copied()).unwrap_or(NONE)).collect();
+        let mut shifted = vec![NONE; syms.len()];
+        for (i, b) in base.iter().enumerate() { if *b != NONE { shifted[*b as usize] = i as u16 } }
+        let (mut toks, mut uni, mut tix): (Vec<Tok>, Vec<(f32, f32)>, HashMap<&str, u16>) = (vec![], vec![], HashMap::new());
+        for (t, c) in &st.uni {
+            let (mods, s) = keys::parse_token(t);
+            if let Some(&sym) = ix.get(s) { tix.insert(t, toks.len() as u16); toks.push(Tok { sym, mods }); let v = (*c as f64 / total) as f32; uni.push((v, v)) }
+        }
+        // Give every symbol a tiny weight so unused ones still land somewhere sensible.
+        let plain = !st.uni.contains_key("bspc");
+        for (i, s) in syms.iter().enumerate() {
+            let e = if plain { EDITING.iter().find(|e| e.0 == s).map_or(0.0, |e| e.1) } else { 0.0 };
+            let v = e.max(2e-5) as f32;
+            toks.push(Tok { sym: i as u16, mods: 0 });
+            uni.push((v, v));
+        }
+        let mut pairs = vec![];
+        for ((a, b), c) in &st.bi {
+            let v = (c.n as f64 / total) as f32;
+            if let Some(&b) = tix.get(b.as_str()) { if let Some(&a) = tix.get(a.as_str()) { uni[b as usize].1 -= v; pairs.push((a, b, v, false)) } }
+        }
+        let mut skips: HashMap<(u16, u16), f64> = HashMap::new();
+        let mut tris = vec![];
+        for ((a, b, c), n) in &st.tri {
+            if let (Some(&a), Some(&c)) = (tix.get(a.as_str()), tix.get(c.as_str())) {
+                *skips.entry((a, c)).or_default() += *n as f64 / total;
+                if let Some(&b) = tix.get(b.as_str()) { tris.push(([a, b, c], (*n as f64 / total) as f32)) }
+            }
+        }
+        pairs.extend(skips.into_iter().map(|((a, b), v)| (a, b, v as f32, true)));
+        // The search keeps the most frequent sequences; the final report always uses everything.
+        pairs.sort_by(|a, b| b.2.total_cmp(&a.2).then((a.0, a.1).cmp(&(b.0, b.1))));
+        tris.sort_by(|a, b| b.1.total_cmp(&a.1).then(a.0.cmp(&b.0)));
+        pairs.truncate(12000);
+        tris.truncate(12000);
+        let learn: Vec<_> = learn_pairs().iter().filter_map(|(a, b, x, y)| Some((*ix.get(a.as_str())?, *ix.get(b.as_str())?, *x, *y))).collect();
+        let mut by_sym = vec![Touch::default(); syms.len()];
+        for (i, t) in toks.iter().enumerate() { by_sym[t.sym as usize].toks.push(i as u32) }
+        let uniq = |v: &[u16]| { let mut v = v.to_vec(); v.sort(); v.dedup(); v };
+        for (i, p) in pairs.iter().enumerate() { for s in uniq(&[toks[p.0 as usize].sym, toks[p.1 as usize].sym]) { by_sym[s as usize].pairs.push(i as u32) } }
+        for (i, t) in tris.iter().enumerate() { for s in uniq(&t.0.map(|t| toks[t as usize].sym)) { by_sym[s as usize].tris.push(i as u32) } }
+        for (i, p) in learn.iter().enumerate() { by_sym[p.0 as usize].learn.push(i as u32); by_sym[p.1 as usize].learn.push(i as u32) }
+        let mut modsets = vec![];
+        for t in &toks {
+            let extra = if base[t.sym as usize] != NONE { keys::S } else { 0 };
+            for m in [t.mods, t.mods | extra] { if !modsets.contains(&m) { modsets.push(m) } }
+        }
+        let mut mod_ix = [0; 16];
+        for (i, m) in modsets.iter().enumerate() { mod_ix[*m as usize] = i as u8 }
+        let letter = syms.iter().map(|s| keys::is_letter(s)).collect();
+        Ok(Problem { l, w, base, shifted, toks, uni, pairs, tris, learn, by_sym, modsets, mod_ix, nkeys: l.board.keys.len(), letter, syms })
+    }
+}
+
+/// Costs precomputed for one choice of hold keys.
+struct Tables { n: usize, uni: Vec<f32>, start: Vec<f32>, pair: Vec<f32>, skip: Vec<f32>, fid: Vec<u8>, nslots: usize, act: Vec<usize> }
+impl Tables {
+    fn new(p: &Problem, act: &[usize]) -> Tables {
+        let sc = Scorer { board: &p.l.board, act: act.to_vec() };
+        let nslots = p.nkeys * p.l.cells.len();
+        let n = nslots * p.modsets.len();
+        let st = |i: usize| State { layer: (i % nslots / p.nkeys) as u8, key: (i % nslots % p.nkeys) as u16, mods: p.modsets[i / nslots] };
+        let mut t = Tables { n, uni: vec![], start: vec![], pair: Vec::with_capacity(n * n), skip: Vec::with_capacity(p.nkeys * p.nkeys), fid: vec![], nslots, act: act.to_vec() };
+        for i in 0..n {
+            t.uni.push(sc.unary(st(i)).cost(p.w));
+            t.start.push(sc.start(st(i)).cost(p.w));
+            for j in 0..n { t.pair.push(sc.pair(st(i), st(j)).cost(p.w)) }
+        }
+        for i in 0..p.nkeys { for j in 0..p.nkeys { t.skip.push(sc.skip(st(i), st(j)).cost(p.w)) } }
+        t.fid = p.l.board.keys.iter().map(|k| k.fid() as u8).collect();
+        t
+    }
+}
+
+/// Current placement plus the cost of every sequence, so a move only recomputes what it touches.
+struct Search<'a> {
+    p: &'a Problem<'a>,
+    t: &'a Tables,
+    slot: Vec<u16>,       // symbol -> slot or POOL
+    at: Vec<u16>,         // slot -> symbol or NONE
+    open: Vec<u16>,       // slots that may change
+    pool: Vec<u16>,       // symbols that may be off the layout
+    state: Vec<u32>,      // token -> table index
+    key: Vec<u16>,        // token -> key
+    c_uni: Vec<f32>, c_pair: Vec<f32>, c_tri: Vec<f32>, c_learn: Vec<f32>,
+    stamp: Vec<u32>, now: u32,
+    undo: Vec<(u8, u32, f32)>,
+}
+
+impl<'a> Search<'a> {
+    fn new(p: &'a Problem<'a>, t: &'a Tables, o: &Options, rng: &mut Rng, keep_start: bool) -> Result<Self, String> {
+        let ns = t.nslots;
+        let mut slot = vec![POOL; p.syms.len()];
+        let mut at = vec![NONE; ns];
+        let mut open = vec![];
+        let ix: HashMap<&str, usize> = p.syms.iter().enumerate().map(|(i, s)| (s.as_str(), i)).collect();
+        for s in 0..ns {
+            let (l, k) = (s / p.nkeys, s % p.nkeys);
+            let c = &p.l.cells[l][k];
+            let blocked = p.l.board.keys[k].nosym || (l > 0 && t.act[l] == k) || (l == 0 && !o.tap_hold && t.act[1..].contains(&k));
+            if c.movable() && !blocked { open.push(s as u16) }
+            if let Cell::Fixed(x) = c { if let Some(&i) = ix.get(x.as_str()) { slot[i] = s as u16; at[s] = i as u16 } }
+        }
+        let fixed: Vec<bool> = slot.iter().map(|s| *s != POOL).collect();
+        if keep_start {
+            for &s in &open {
+                if let Cell::Free(x) = &p.l.cells[s as usize / p.nkeys][s as usize % p.nkeys] { if let Some(&i) = ix.get(x.as_str()) { slot[i] = s; at[s as usize] = i as u16 } }
+            }
+        }
+        // Place the rest: letters first, then what has no Shift fallback, then shifted symbols if room is left.
+        let mut todo: Vec<usize> = (0..p.syms.len()).filter(|i| slot[*i] == POOL).collect();
+        for i in (1..todo.len()).rev() { todo.swap(i, rng.below(i + 1)) }
+        todo.sort_by_key(|i| if p.letter[*i] { 0 } else if p.base[*i] == NONE { 1 } else { 2 });
+        let mut empty: Vec<u16> = open.iter().copied().filter(|s| at[*s as usize] == NONE).collect();
+        for i in (1..empty.len()).rev() { empty.swap(i, rng.below(i + 1)) }
+        let mut lost = vec![];
+        for i in todo {
+            let q = empty.iter().rposition(|s| !p.letter[i] || p.letter_ok(*s, o));
+            match q { Some(q) => { let s = empty.swap_remove(q); slot[i] = s; at[s as usize] = i as u16 } None if p.base[i] != NONE => {} None => lost.push(p.syms[i].clone()) }
+        }
+        if !lost.is_empty() {
+            return Err(format!("not enough open cells: no room for {}.\nAdd a layer, mark more cells `??`, or list symbols you don't need on a `skip` line.\nLetters only go on layer 0 and not on thumbs, unless you pass --layer-letters or --thumb-letters.", lost.join(" ")));
+        }
+        let pool = (0..p.syms.len()).filter(|i| p.base[*i] != NONE && !fixed[*i]).map(|i| i as u16).collect();
+        let n = p.toks.len();
+        let mut s = Search { p, t, slot, at, open, pool, state: vec![0; n], key: vec![0; n], c_uni: vec![0.0; n], c_pair: vec![0.0; p.pairs.len()],
+            c_tri: vec![0.0; p.tris.len()], c_learn: vec![0.0; p.learn.len()], stamp: vec![0; p.pairs.len().max(p.tris.len())], now: 0, undo: vec![] };
+        for i in 0..n { s.resolve(i) }
+        for i in 0..n { s.c_uni[i] = s.uni_cost(i) }
+        for i in 0..p.pairs.len() { s.c_pair[i] = s.pair_cost(i) }
+        for i in 0..p.tris.len() { s.c_tri[i] = s.tri_cost(i) }
+        for i in 0..p.learn.len() { s.c_learn[i] = s.learn_cost(i) }
+        Ok(s)
+    }
+    fn total(&self) -> f64 { [&self.c_uni, &self.c_pair, &self.c_tri, &self.c_learn].iter().flat_map(|v| v.iter()).map(|x| *x as f64).sum() }
+    fn resolve(&mut self, i: usize) {
+        let t = &self.p.toks[i];
+        let (mut s, mut m) = (self.slot[t.sym as usize], t.mods);
+        if s == POOL { s = self.slot[self.p.base[t.sym as usize] as usize]; m |= keys::S }
+        self.state[i] = self.p.mod_ix[m as usize] as u32 * self.t.nslots as u32 + s as u32;
+        self.key[i] = s % self.p.nkeys as u16;
+    }
+    #[inline] fn uni_cost(&self, i: usize) -> f32 { let (a, b) = self.p.uni[i]; let s = self.state[i] as usize; a * self.t.uni[s] + b * self.t.start[s] }
+    #[inline] fn pair_cost(&self, i: usize) -> f32 {
+        let (a, b, v, skip) = self.p.pairs[i];
+        let (a, b) = (a as usize, b as usize);
+        v * if skip { self.t.skip[self.key[a] as usize * self.p.nkeys + self.key[b] as usize] } else { self.t.pair[self.state[a] as usize * self.t.n + self.state[b] as usize] }
+    }
+    #[inline] fn tri_cost(&self, i: usize) -> f32 {
+        let (t, v) = self.p.tris[i];
+        let f = t.map(|t| self.t.fid[self.key[t as usize] as usize]);
+        v * self.p.w.points_ms * [0.0, self.p.w.redirect, self.p.w.redirect + self.p.w.weak_redirect][redirect(f[0], f[1], f[2])]
+    }
+    fn learn_cost(&self, i: usize) -> f32 {
+        let (a, b, x, y) = self.p.learn[i];
+        let (a, b) = (self.slot[a as usize], self.slot[b as usize]);
+        if a == POOL || b == POOL { return if a == b { 0.0 } else { self.p.w.learn } }
+        let nk = self.p.nkeys;
+        self.p.w.learn * learn_cost(&self.p.l.board, (a as usize / nk, a as usize % nk), (b as usize / nk, b as usize % nk), x, y)
+    }
+    fn put(&mut self, sym: u16, s: u16) {
+        if sym != NONE { self.slot[sym as usize] = s }
+        if s != POOL { self.at[s as usize] = sym }
+    }
+    /// Recompute everything that depends on these symbols and return the change in cost.
+    fn update(&mut self, moved: &[u16]) -> f64 {
+        let mut all: Vec<u16> = Vec::with_capacity(moved.len() * 2);
+        for &m in moved.iter().filter(|m| **m != NONE) {
+            all.push(m);
+            // `!` typed as Shift+1 moves together with `1`
+            let d = self.p.shifted[m as usize];
+            if d != NONE && self.slot[d as usize] == POOL { all.push(d) }
+        }
+        let p = self.p;
+        self.undo.clear();
+        let mut d = 0.0;
+        for &m in &all { for &i in &p.by_sym[m as usize].toks { self.resolve(i as usize) } }
+        for &m in &all { for &i in &p.by_sym[m as usize].toks {
+            let c = self.uni_cost(i as usize);
+            let o = std::mem::replace(&mut self.c_uni[i as usize], c);
+            d += (c - o) as f64; self.undo.push((0, i, o));
+        } }
+        self.now += 1;
+        for &m in &all { for &i in &p.by_sym[m as usize].pairs {
+            if std::mem::replace(&mut self.stamp[i as usize], self.now) == self.now { continue }
+            let c = self.pair_cost(i as usize);
+            let o = std::mem::replace(&mut self.c_pair[i as usize], c);
+            if c != o { d += (c - o) as f64; self.undo.push((1, i, o)) }
+        } }
+        self.now += 1;
+        for &m in &all { for &i in &p.by_sym[m as usize].tris {
+            if std::mem::replace(&mut self.stamp[i as usize], self.now) == self.now { continue }
+            let c = self.tri_cost(i as usize);
+            let o = std::mem::replace(&mut self.c_tri[i as usize], c);
+            if c != o { d += (c - o) as f64; self.undo.push((2, i, o)) }
+        } }
+        for &m in &all { for &i in &p.by_sym[m as usize].learn {
+            let c = self.learn_cost(i as usize);
+            let o = std::mem::replace(&mut self.c_learn[i as usize], c);
+            if c != o { d += (c - o) as f64; self.undo.push((3, i, o)) }
+        } }
+        d
+    }
+    fn revert(&mut self, moved: &[u16]) {
+        for (k, i, o) in self.undo.drain(..).rev() {
+            match k { 0 => self.c_uni[i as usize] = o, 1 => self.c_pair[i as usize] = o, 2 => self.c_tri[i as usize] = o, _ => self.c_learn[i as usize] = o }
+        }
+        for &m in moved.iter().filter(|m| **m != NONE) {
+            for j in 0..self.p.by_sym[m as usize].toks.len() { let i = self.p.by_sym[m as usize].toks[j] as usize; self.resolve(i) }
+            let d = self.p.shifted[m as usize];
+            if d != NONE && self.slot[d as usize] == POOL {
+                for j in 0..self.p.by_sym[d as usize].toks.len() { let i = self.p.by_sym[d as usize].toks[j] as usize; self.resolve(i) }
+            }
+        }
+    }
+    fn fits(&self, sym: u16, s: u16, o: &Options) -> bool { sym == NONE || !self.p.letter[sym as usize] || self.p.letter_ok(s, o) }
+    /// Swap contents of slots pairwise; `b` may be a pool symbol. Returns swaps to undo.
+    fn apply(&mut self, mv: &Move) -> Vec<u16> {
+        let mut moved = vec![];
+        for &(a, b) in &mv.swaps {
+            let (x, y) = (self.at[a as usize], self.at[b as usize]);
+            self.put(x, b); self.put(y, a);
+            moved.push(x); moved.push(y);
+        }
+        if let Some((s, sym)) = mv.pool {
+            // the symbol on `s` (if any) goes off the layout, `sym` (if any) comes on
+            let x = self.at[s as usize];
+            if x != NONE { self.slot[x as usize] = POOL }
+            self.at[s as usize] = NONE;
+            self.put(sym, s);
+            moved.push(x); moved.push(sym);
+        }
+        moved.sort(); moved.dedup();
+        moved
+    }
+    fn unapply(&mut self, mv: &Move, old: u16) {
+        if let Some((s, sym)) = mv.pool {
+            if sym != NONE { self.slot[sym as usize] = POOL }
+            self.at[s as usize] = NONE;
+            self.put(old, s);
+        }
+        for &(a, b) in mv.swaps.iter().rev() { let (x, y) = (self.at[a as usize], self.at[b as usize]); self.put(x, b); self.put(y, a) }
+    }
+    fn try_move(&mut self, mv: &Move, accept: impl FnOnce(f64) -> bool) -> f64 {
+        let old = mv.pool.map_or(NONE, |(s, _)| self.at[s as usize]);
+        let moved = self.apply(mv);
+        let d = self.update(&moved);
+        if accept(d) { return d }
+        self.unapply(mv, old);
+        // `moved` states are recomputed from the restored placement
+        self.revert(&moved);
+        0.0
+    }
+    fn random_move(&mut self, rng: &mut Rng, o: &Options) -> Option<Move> {
+        if self.open.is_empty() { return None }
+        let a = self.open[rng.below(self.open.len())];
+        let r = rng.below(100);
+        let x = self.at[a as usize];
+        if r < 12 && !self.pool.is_empty() {
+            // bring a shifted symbol on, or send one off
+            let removable = x == NONE || self.p.base[x as usize] != NONE;
+            if !removable { return None }
+            let sym = self.pool[rng.below(self.pool.len())];
+            let sym = if self.slot[sym as usize] == POOL { sym } else { NONE };
+            return (sym != NONE || x != NONE).then(|| Move { swaps: vec![], pool: Some((a, sym)) });
+        }
+        if r < 15 && !self.p.learn.is_empty() {
+            // carry a whole group (number pad, arrows, brackets) somewhere else
+            let l = self.p.learn[rng.below(self.p.learn.len())];
+            let mut g = vec![l.0, l.1];
+            let mut i = 0;
+            while i < g.len() { for &j in &self.p.by_sym[g[i] as usize].learn { let q = self.p.learn[j as usize]; for s in [q.0, q.1] { if !g.contains(&s) { g.push(s) } } } i += 1 }
+            let nk = self.p.nkeys;
+            let anchor = self.slot[g[0] as usize];
+            if anchor == POOL || anchor == a { return None }
+            let (from, to) = (&self.p.l.board.keys[anchor as usize % nk], &self.p.l.board.keys[a as usize % nk]);
+            let mut swaps = vec![];
+            let mut used = vec![];
+            for s in g {
+                let sl = self.slot[s as usize];
+                if sl == POOL || sl as usize / nk != anchor as usize / nk { continue }
+                let k = &self.p.l.board.keys[sl as usize % nk];
+                let (r, c) = (k.row + to.row - from.row, k.col + to.col - from.col);
+                let j = self.p.l.board.keys.iter().position(|q| q.row == r && q.col == c)?;
+                let t = (a as usize / nk * nk + j) as u16;
+                if used.contains(&sl) || used.contains(&t) || !self.open.contains(&t) || !self.open.contains(&sl) { return None }
+                if !self.fits(self.at[t as usize], sl, o) || !self.fits(s, t, o) { return None }
+                used.push(sl); used.push(t);
+                swaps.push((sl, t));
+            }
+            return Some(Move { swaps, pool: None });
+        }
+        let b = self.open[rng.below(self.open.len())];
+        let y = self.at[b as usize];
+        (a != b && (x != NONE || y != NONE) && self.fits(x, b, o) && self.fits(y, a, o)).then(|| Move { swaps: vec![(a, b)], pool: None })
+    }
+    fn anneal(&mut self, moves: u64, rng: &mut Rng, o: &Options, hot: f64) -> f64 {
+        // Start temperature: typical size of a worsening move.
+        let (mut up, mut n) = (0.0, 0);
+        for _ in 0..500 { if let Some(m) = self.random_move(rng, o) { self.try_move(&m, |d| { if d > 0.0 { up += d; n += 1 } false }); } }
+        let t0 = (up / n.max(1) as f64 * hot).max(1e-9);
+        let mut cost = self.total();
+        let mut best = (cost, self.slot.clone());
+        for i in 0..moves {
+            let temp = t0 * (1e-4f64).powf(i as f64 / moves as f64);
+            let Some(m) = self.random_move(rng, o) else { continue };
+            let u = rng.unit();
+            cost += self.try_move(&m, |d| d <= 0.0 || u < (-d / temp).exp());
+            if cost < best.0 - 1e-9 { best.0 = cost; best.1.copy_from_slice(&self.slot) }
+        }
+        self.restore(&best.1);
+        // Finish with every single swap until none helps.
+        loop {
+            let mut gain = 0.0;
+            for i in 0..self.open.len() {
+                for j in 0..i {
+                    let (a, b) = (self.open[i], self.open[j]);
+                    let (x, y) = (self.at[a as usize], self.at[b as usize]);
+                    if (x == NONE && y == NONE) || !self.fits(x, b, o) || !self.fits(y, a, o) { continue }
+                    gain += self.try_move(&Move { swaps: vec![(a, b)], pool: None }, |d| d < -1e-5);
+                }
+            }
+            if gain > -1e-5 { break }
+        }
+        self.total()
+    }
+    /// Oxeylyzer's method: improve until no single change helps, shake with 5 random moves, repeat.
+    fn climb(&mut self, moves: u64, rng: &mut Rng, o: &Options) -> f64 {
+        let mut left = moves as i64;
+        let mut order: Vec<(u16, u16)> = (0..self.open.len()).flat_map(|i| (0..i).map(move |j| (i, j))).map(|(i, j)| (self.open[i], self.open[j])).collect();
+        let mut best = (f64::MAX, self.slot.clone());
+        while left > 0 {
+            for i in (1..order.len()).rev() { order.swap(i, rng.below(i + 1)) }
+            loop {
+                let mut gain = 0.0;
+                for &(a, b) in &order {
+                    let (x, y) = (self.at[a as usize], self.at[b as usize]);
+                    if (x == NONE && y == NONE) || !self.fits(x, b, o) || !self.fits(y, a, o) { continue }
+                    left -= 1;
+                    gain += self.try_move(&Move { swaps: vec![(a, b)], pool: None }, |d| d < -1e-5);
+                }
+                for i in 0..self.open.len() {
+                    let a = self.open[i];
+                    let x = self.at[a as usize];
+                    if x == NONE {
+                        for j in 0..self.pool.len() {
+                            let y = self.pool[j];
+                            if self.slot[y as usize] != POOL { continue }
+                            left -= 1;
+                            let d = self.try_move(&Move { swaps: vec![], pool: Some((a, y)) }, |d| d < -1e-5);
+                            if d < 0.0 { gain += d; break }
+                        }
+                    } else if self.p.base[x as usize] != NONE { left -= 1; gain += self.try_move(&Move { swaps: vec![], pool: Some((a, NONE)) }, |d| d < -1e-5) }
+                }
+                if gain > -1e-5 || left <= 0 { break }
+            }
+            let c = self.total();
+            if c < best.0 { best = (c, self.slot.clone()) } else { self.restore(&best.1) }
+            if left > 0 { let mut k = 0; while k < 5 { if let Some(m) = self.random_move(rng, o) { self.try_move(&m, |_| true); k += 1 } } }
+        }
+        self.restore(&best.1);
+        self.total()
+    }
+    fn restore(&mut self, slots: &[u16]) {
+        for &s in &self.open { self.at[s as usize] = NONE }
+        self.slot.copy_from_slice(slots);
+        for (i, s) in slots.iter().enumerate() { if *s != POOL { self.at[*s as usize] = i as u16 } }
+        let all: Vec<u16> = (0..slots.len() as u16).collect();
+        self.update(&all);
+    }
+    fn layout(&self) -> Layout {
+        let mut l = self.p.l.clone();
+        for n in 1..l.holds.len() { l.holds[n] = Hold::Key(self.t.act[n]) }
+        for &s in &self.open {
+            let c = &mut l.cells[s as usize / self.p.nkeys][s as usize % self.p.nkeys];
+            *c = match self.at[s as usize] { NONE => Cell::Closed, x => Cell::Fixed(self.p.syms[x as usize].clone()) };
+        }
+        for c in l.cells.iter_mut().flatten() { if c.movable() { *c = Cell::Closed } }
+        l
+    }
+}
+struct Move { swaps: Vec<(u16, u16)>, pool: Option<(u16, u16)> }
+
+/// All sensible ways to choose hold keys for the `hold auto` layers.
+fn hold_choices(l: &Layout, tap_hold: bool) -> Vec<Vec<usize>> {
+    let thumbs: Vec<usize> = (0..l.board.keys.len()).filter(|k| l.board.keys[*k].layer_ok).collect();
+    let mut out = vec![vec![0]];
+    // Two auto layers without fixed cells are interchangeable, so only try them in one order.
+    let blank = |n: usize| l.cells[n].iter().all(|c| !matches!(c, Cell::Fixed(_)));
+    for n in 1..l.holds.len() {
+        let mut next = vec![];
+        for o in out {
+            let taken: Vec<usize> = l.holds.iter().filter_map(|h| if let Hold::Key(k) = h { Some(*k) } else { None }).chain(o[1..].iter().copied()).collect();
+            let c: Vec<usize> = match l.holds[n] {
+                Hold::Key(k) => vec![k],
+                _ => thumbs.iter().copied().filter(|k| !taken.contains(k) && !matches!(l.cells[n][*k], Cell::Fixed(_)) && (tap_hold || !matches!(l.cells[0][*k], Cell::Fixed(_)))
+                    && !(1..n).any(|m| l.holds[m] == Hold::Auto && blank(m) && blank(n) && l.cells[m] == l.cells[n] && o[m] > *k)).collect(),
+            };
+            for k in c { let mut v = o.clone(); v.push(k); next.push(v) }
+        }
+        out = next;
+    }
+    out
+}
+
+/// Returns the best layout and a line per finalist.
+pub fn optimize(l: &Layout, st: &Stats, w: &Weights, o: &Options) -> Result<(Layout, Vec<String>, usize), String> {
+    let p = Problem::new(l, st, w)?;
+    let choices = hold_choices(l, o.tap_hold);
+    if choices.is_empty() { return Err("no way to give every layer its own hold key".into()) }
+    let clock = std::time::Instant::now();
+    let names = |c: &[usize]| c[1..].iter().map(|k| l.board.keys[*k].id.as_str()).collect::<Vec<_>>().join("+");
+    // Measure speed once, then split the time: 40% to compare hold keys, 60% on the best few.
+    let t = Tables::new(&p, &choices[0]);
+    let mut rng = Rng(o.seed);
+    let mut s = Search::new(&p, &t, o, &mut rng, true)?;
+    let c = std::time::Instant::now();
+    for i in 0..30_000 { if let Some(m) = s.random_move(&mut rng, o) { let u = rng.unit(); s.try_move(&m, |d| d < 0.0 || (i < 2000 && u < 0.5)); } }
+    let rate = 30_000.0 / c.elapsed().as_secs_f64();
+    drop(s);
+    eprintln!("{} symbols, {} ways to choose the layer keys, about {:.0}k moves/s per thread", p.syms.len(), choices.len(), rate / 1000.0);
+    let round = |jobs: &[(usize, u64)], secs: f64| -> Vec<(f64, usize, Layout)> {
+        let moves = ((secs * rate * o.threads as f64 / jobs.len() as f64) as u64).max(20_000);
+        let next = std::sync::atomic::AtomicUsize::new(0);
+        let out = std::sync::Mutex::new(vec![]);
+        std::thread::scope(|sc| {
+            for _ in 0..o.threads.min(jobs.len()) {
+                sc.spawn(|| loop {
+                    let i = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    let Some(&(c, seed)) = jobs.get(i) else { break };
+                    let t = Tables::new(&p, &choices[c]);
+                    let mut rng = Rng(seed);
+                    if let Ok(mut s) = Search::new(&p, &t, o, &mut rng, false) {
+                        let v = if o.ils { s.climb(moves, &mut rng, o) } else { s.anneal(moves, &mut rng, o, 0.5) };
+                        out.lock().unwrap().push((v, c, s.layout()));
+                    }
+                });
+            }
+        });
+        let mut v = out.into_inner().unwrap();
+        v.sort_by(|a, b| a.0.total_cmp(&b.0).then(a.1.cmp(&b.1)));
+        v
+    };
+    let seed = |i: usize| o.seed.wrapping_mul(1_000_003).wrapping_add(i as u64);
+    let mut fin: Vec<usize> = vec![0];
+    if choices.len() > 1 {
+        let r = round(&(0..choices.len()).map(|c| (c, seed(c))).collect::<Vec<_>>(), o.seconds * 0.4);
+        fin = r.iter().take(3).map(|x| x.1).collect();
+        eprintln!("layer keys compared after {:.0}s, best: {}", clock.elapsed().as_secs_f64(), fin.iter().map(|c| names(&choices[*c])).collect::<Vec<_>>().join(", "));
+    }
+    let runs = (o.threads * 3).max(6);
+    let left = (o.seconds - clock.elapsed().as_secs_f64()).max(0.2);
+    let mut r = round(&(0..runs).map(|i| (fin[i % fin.len()], seed(1000 + i))).collect::<Vec<_>>(), left);
+    if r.is_empty() { return Err("no valid arrangement found".into()) }
+    let log = r.iter().map(|x| format!("{:.4}  hold {}", x.0, if l.holds.len() > 1 { names(&choices[x.1]) } else { "-".into() })).collect();
+    let near = r.iter().filter(|x| x.0 <= r[0].0 * 1.01).count();
+    Ok((r.swap_remove(0).2, log, near))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    const TEXT: &str = "fn main() { let x = [1, 2, 3]; println!(\"{}\", x[0] + 42); }\nThe quick brown fox jumps over the lazy dog; It's 100% fine & (mostly) done.\nif a != b || c <= d { return Some(&v[..n]) }\n";
+    fn data() -> Stats {
+        let mut s = Stats::default();
+        s.import_text(&TEXT.repeat(3));
+        for t in ["C-c", "C-v", "C-S-left", "left", "down", "bspc", "bspc", "A-tab"] { *s.uni.entry(t.into()).or_default() += 9.0 }
+        s.bi.insert(("C-c".into(), "down".into()), crate::data::Pair { n: 5.0, ..Default::default() });
+        s.bi.insert(("down".into(), "C-v".into()), crate::data::Pair { n: 5.0, ..Default::default() });
+        s
+    }
+    fn open(layers: usize) -> Layout {
+        let mut t = String::from("board split36\n");
+        for n in 0..layers { t += &format!("layer {n} free\n{}\n", "?? ".repeat(36)) }
+        Layout::parse(&t).unwrap()
+    }
+    const O: Options = Options { seconds: 0.5, threads: 2, seed: 1, thumb_letters: false, layer_letters: false, tap_hold: true, ils: false };
+
+    #[test]
+    fn incremental_cost_matches_full_recount() {
+        let (l, st, w) = (open(3), data(), Weights::default());
+        let p = Problem::new(&l, &st, &w).unwrap();
+        let t = Tables::new(&p, &hold_choices(&l, true)[4]);
+        let mut rng = Rng(7);
+        let mut s = Search::new(&p, &t, &O, &mut rng, false).unwrap();
+        let mut c = s.total();
+        for i in 0..20_000 {
+            if let Some(m) = s.random_move(&mut rng, &O) { let u = rng.unit(); c += s.try_move(&m, |d| d < 0.0 || u < 0.5) }
+            if i % 1000 == 0 {
+                for i in 0..p.toks.len() { let old = (s.state[i], s.key[i]); s.resolve(i); assert_eq!(old, (s.state[i], s.key[i])) }
+                let full: f64 = (0..p.toks.len()).map(|i| s.uni_cost(i) as f64).chain((0..p.pairs.len()).map(|i| s.pair_cost(i) as f64))
+                    .chain((0..p.tris.len()).map(|i| s.tri_cost(i) as f64)).chain((0..p.learn.len()).map(|i| s.learn_cost(i) as f64)).sum();
+                assert!((full - c).abs() < 1e-2, "step {i}: {full} vs {c}");
+                for (x, sl) in s.slot.iter().enumerate() { if *sl == POOL { assert!(p.base[x] != NONE) } else { assert_eq!(s.at[*sl as usize] as usize, x) } }
+            }
+        }
+    }
+    #[test]
+    fn search_cost_matches_report() {
+        let (l, st, w) = (open(3), data(), Weights::default());
+        let mut p = Problem::new(&l, &st, &w).unwrap();
+        for (i, u) in p.uni.iter_mut().enumerate() { if i >= p.toks.len() - p.syms.len() { *u = (0.0, 0.0) } } // drop filler weights
+        let t = Tables::new(&p, &hold_choices(&l, true)[2]);
+        let mut rng = Rng(3);
+        let mut s = Search::new(&p, &t, &O, &mut rng, false).unwrap();
+        s.anneal(5000, &mut rng, &O, 0.5);
+        let r = evaluate(&s.layout(), &st, &w).unwrap();
+        let learn: f64 = s.c_learn.iter().map(|x| *x as f64).sum();
+        assert!((r.cost - (s.total() - learn)).abs() < 1e-2, "{} vs {}", r.cost, s.total() - learn);
+        assert!(r.missing.is_empty());
+    }
+    #[test]
+    fn respects_the_wanted_layout() {
+        let base = "q w f p b j l u y ;\na r s t g m n e i o\nz x c d v k h , . /\nesc spc tab ent bspc '\n";
+        let row = "?? ".repeat(29);
+        let l = Layout::parse(&format!("board split36\nskip f1 f2 f3 f4 f5 f6 f7 f8 f9 f10 f11 f12\nlayer 0\n{base}layer 1 hold LT1\n@ {row} -- -- -- -- -- --\nlayer 2 hold auto free\n@left {row} -- -- -- -- -- --\n")).unwrap();
+        let (b, ..) = optimize(&l, &data(), &Weights::default(), &O).unwrap();
+        assert_eq!(b.cells[0], l.cells[0]);
+        assert_eq!(b.cells[1][0], Cell::Fixed("@".into()));
+        assert_eq!(b.cells[2][0], Cell::Fixed("left".into()));
+        assert_eq!(b.holds[1], l.holds[1]);
+        assert!(b.cells[2][30..].iter().all(|c| *c == Cell::Closed));
+        assert!(!b.render().contains("f12\n") || b.render().contains("skip"));
+        Layout::parse(&b.render()).unwrap();
+        assert!(evaluate(&b, &data(), &Weights::default()).unwrap().missing.is_empty());
+        let tight = Layout::parse(&format!("board split36\nlayer 0\n{base}")).unwrap();
+        assert!(optimize(&tight, &data(), &Weights::default(), &O).err().unwrap().contains("no room"));
+    }
+}

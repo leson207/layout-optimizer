@@ -1,0 +1,65 @@
+# key <id> <hand> <finger p|r|m|i|t> <row> <col> <x> <y> <effort> [layer] [nosym]
+#   layer = may be used as a hold-for-layer key;  nosym = never holds a symbol (modifier-only key)
+# mod <C|S|A|G> <key ids...>
+key L00 L p 0 0 0 0.50 4.6
+key L01 L p 0 1 1 0.38 4.0
+key L02 L r 0 2 2 0.12 3.3
+key L03 L m 0 3 3 0.00 2.8
+key L04 L i 0 4 4 0.12 2.8
+key L05 L i 0 5 5 0.25 3.6
+key R05 R i 0 10 10 0.25 3.6
+key R04 R i 0 11 11 0.12 2.8
+key R03 R m 0 12 12 0.00 2.8
+key R02 R r 0 13 13 0.12 3.3
+key R01 R p 0 14 14 0.38 4.0
+key R00 R p 0 15 15 0.50 4.6
+key L10 L p 1 0 0 1.50 3.9
+key L11 L p 1 1 1 1.38 3.0
+key L12 L r 1 2 2 1.12 2.4
+key L13 L m 1 3 3 1.00 2.0
+key L14 L i 1 4 4 1.12 2.2
+key L15 L i 1 5 5 1.25 3.2
+key R15 R i 1 10 10 1.25 3.2
+key R14 R i 1 11 11 1.12 2.2
+key R13 R m 1 12 12 1.00 2.0
+key R12 R r 1 13 13 1.12 2.4
+key R11 R p 1 14 14 1.38 3.0
+key R10 R p 1 15 15 1.50 3.9
+key L20 L p 2 0 0 2.50 3.4
+key L21 L p 2 1 1 2.38 1.6
+key L22 L r 2 2 2 2.12 1.3
+key L23 L m 2 3 3 2.00 1.1
+key L24 L i 2 4 4 2.12 1.0
+key L25 L i 2 5 5 2.25 2.9
+key R25 R i 2 10 10 2.25 2.9
+key R24 R i 2 11 11 2.12 1.0
+key R23 R m 2 12 12 2.00 1.1
+key R22 R r 2 13 13 2.12 1.3
+key R21 R p 2 14 14 2.38 1.6
+key R20 R p 2 15 15 2.50 3.4
+key L30 L p 3 0 0 3.50 3.9 nosym
+key L31 L p 3 1 1 3.38 3.2
+key L32 L r 3 2 2 3.12 2.6
+key L33 L m 3 3 3 3.00 2.3
+key L34 L i 3 4 4 3.12 1.6
+key L35 L i 3 5 5 3.25 3.0
+key R35 R i 3 10 10 3.25 3.0
+key R34 R i 3 11 11 3.12 1.6
+key R33 R m 3 12 12 3.00 2.3
+key R32 R r 3 13 13 3.12 2.6
+key R31 R p 3 14 14 3.38 3.2
+key R30 R p 3 15 15 3.50 3.9 nosym
+key LT0 L t 4 2 1.75 4.37 3.6 nosym
+key LT1 L t 4 3 2.75 4.12 2.8 nosym
+key LT2 L t 4 4 3.75 4.12 1.9 nosym
+key LT3 L t 4 5 4.9 4.12 1.1 layer
+key LT4 L t 4 6 6 4.1 1.4 layer
+key RT0 R t 4 9 9 4.1 1.4 layer
+key RT1 R t 4 10 10.1 4.12 1.1 layer
+key RT2 R t 4 11 11.25 4.12 1.9 nosym
+key RT3 R t 4 12 12.25 4.12 2.8 nosym
+key RT4 R t 4 13 13.25 4.37 3.6 nosym
+mod S L30 R30
+mod C LT2 RT2
+mod A LT1 RT3
+mod G LT0 RT4
